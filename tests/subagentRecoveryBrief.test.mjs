@@ -198,10 +198,10 @@ test("the brief is generated only for abnormal terminations with real execution"
 		false,
 		"a clean success must not qualify",
 	);
-	assert.equal(shouldGenerateRecoveryBrief({ ...base, stopped: true }), false, "an explicit stop must not qualify");
-	assert.equal(shouldGenerateRecoveryBrief({ ...base, interrupted: true }), false, "an explicit interrupt must not qualify");
+	assert.equal(shouldGenerateRecoveryBrief({ ...base, stopped: true }), true, "an explicit stop must qualify");
+	assert.equal(shouldGenerateRecoveryBrief({ ...base, interrupted: true }), true, "an explicit interrupt must qualify");
 	assert.equal(shouldGenerateRecoveryBrief({ ...base, detached: true }), false, "a still-live detach receipt must not qualify");
-	assert.equal(shouldGenerateRecoveryBrief({ ...base, aborted: true }), false, "parent cancellation must not qualify");
+	assert.equal(shouldGenerateRecoveryBrief({ ...base, aborted: true }), true, "parent cancellation must qualify");
 	assert.equal(
 		shouldGenerateRecoveryBrief({ ...base, messageCount: 0, toolCount: 0, turns: 0 }),
 		false,
@@ -402,7 +402,7 @@ test("a configured usage budget skips inference and keeps the deterministic brie
 	assert.equal(applied.brief.reason, "usage-budget-configured");
 });
 
-test("cancellation and non-triggering results never invoke inference", async () => {
+test("a stopped or cancelled run returns recorded progress without inference", async () => {
 	let invoked = 0;
 	const generator = async () => {
 		invoked += 1;
@@ -415,8 +415,17 @@ test("cancellation and non-triggering results never invoke inference", async () 
 		generator,
 		aborted: true,
 	});
-	assert.equal(aborted.brief, undefined, "a cancelled run gets no brief");
+	assert.equal(aborted.brief?.source, "fallback");
+	assert.match(aborted.brief.text, /LATE_MILESTONE/);
+	assert.match(aborted.brief.text, /cancel/i);
 	assert.equal(aborted.usage, undefined, "a cancelled run spends nothing");
+	for (const flag of ["stopped", "interrupted"]) {
+		const stopped = await applyRecoveryBrief({
+			result: { ...ABNORMAL_RESULT, [flag]: true }, evidenceInput: baseEvidenceInput(), generator,
+		});
+		assert.equal(stopped.brief?.source, "fallback");
+		assert.match(stopped.brief.text, new RegExp(flag, "i"));
+	}
 	assert.equal(invoked, 0);
 
 	const succeeded = await applyRecoveryBrief({
@@ -462,7 +471,7 @@ test("a successful run never builds evidence for the discarded brief", async () 
 	assert.equal(applied.usage, undefined);
 });
 
-test("cancellation during inference aborts the generator and suppresses the late brief", async () => {
+test("cancellation during inference aborts the generator and promptly reports recorded evidence", async () => {
 	const controller = new AbortController();
 	const usage = { input: 7, output: 3, cacheRead: 0, cacheWrite: 0, cost: 0.1 };
 	let signalStarted;
@@ -481,7 +490,8 @@ test("cancellation during inference aborts the generator and suppresses the late
 	controller.abort();
 	const applied = await pending;
 
-	assert.equal(applied.brief, undefined, "a late brief must never be attached after cancellation");
+	assert.equal(applied.brief?.source, "fallback", "use already captured evidence, not the cancelled inference");
+	assert.match(applied.brief.text, /LATE_MILESTONE/);
 	assert.deepEqual(applied.usage, usage, "usage reported before cancellation must be preserved");
 });
 

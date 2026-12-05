@@ -73,7 +73,7 @@ export async function runForegroundWorkflowWithHandoff(input: {
 	run(signal: AbortSignal): Promise<AgentToolResult<Details>>;
 	partial(): AgentToolResult<Details>;
 	onHandoff?(): void;
-	notify?(run: ForegroundWorkflowContinuation): void;
+	notify?(run: ForegroundWorkflowContinuation, aborted: boolean): void;
 }): Promise<AgentToolResult<Details>> {
 	const controller = new AbortController();
 	const onAbort = () => controller.abort(input.signal.reason);
@@ -147,7 +147,7 @@ export async function runForegroundWorkflowWithHandoff(input: {
 		input.signal.removeEventListener("abort", onAbort);
 		if (input.state.workflowControllers?.get(input.runId) === controller) input.state.workflowControllers.delete(input.runId);
 		if (yielded && input.state.currentSessionId === input.sessionId) {
-			try { input.notify?.(run); } catch { /* A notification failure cannot discard the retained result. */ }
+			try { input.notify?.(run, controller.signal.aborted); } catch { /* A notification failure cannot discard the retained result. */ }
 		}
 		return result;
 	});

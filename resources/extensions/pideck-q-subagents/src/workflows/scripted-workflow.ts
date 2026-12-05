@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join as joinPath, resolve as resolvePath } from "node:path";
 import { Worker } from "node:worker_threads";
-import { drainWorkflowOperations, WORKFLOW_CLEANUP_TIMEOUT_MS } from "./workflow-cleanup.ts";
+import { drainWorkflowOperations, WORKFLOW_CHILD_CLEANUP_TIMEOUT_MS, WORKFLOW_CLEANUP_TIMEOUT_MS } from "./workflow-cleanup.ts";
 import { DEFAULT_GLOBAL_CONCURRENCY_LIMIT, Semaphore } from "../runs/shared/parallel-utils.ts";
 import { HOST_STEP_MAX_COUNT } from "../runs/shared/host-step-status.ts";
 import { classifyTaskMutationIntent } from "../runs/shared/task-intent.ts";
@@ -1202,6 +1202,8 @@ export interface RunWorkflowScriptOptions {
 	};
 	registerStopChild?: (stop: ((key: string, message?: string) => boolean) | undefined) => void;
 	onTrace?: (trace: WorkflowScriptTraceEntry[]) => void;
+	/** Reconcile child receipts that arrive after the bounded failure cleanup. */
+	onLateChildExit?: (child: WorkflowScriptChildResult, partial: WorkflowScriptError["partial"]) => void;
 	onLanePlan?: (lanes: WorkflowLanePlan[]) => void;
 	onEmit?: (emits: unknown[]) => void;
 }
@@ -1869,7 +1871,7 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 	let assemblyFlushTimer: ReturnType<typeof setTimeout> | undefined;
 	let abortError: Error | undefined;
 
-	const partial = (): Omit<WorkflowScriptResult, "value"> => ({ emits, console: consoleEntries, trace, children: childOrder.flatMap((key) => {
+	const partial = (): Omit<WorkflowScriptResult, "value"> => ({ emits, console: consoleEntries, trace: [...trace], children: childOrder.flatMap((key) => {
 		const child = children.get(key);
 		return child ? [child] : [];
 	}) });
@@ -1884,6 +1886,15 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 		} catch (error) {
 			console.error("Workflow onTrace callback failed:", error);
 		}
+	};
+	const publishLateChildExit = (child: WorkflowScriptChildResult) => {
+		const onLateChildExit = options.onLateChildExit;
+		if (!settled || !onLateChildExit) return;
+		// Let the failed tool reply be published before reconciling its retained copy.
+		setImmediate(() => {
+			try { onLateChildExit(child, partial()); }
+			catch (error) { console.error("Failed to reconcile a late workflow child exit:", error); }
+		});
 	};
 	const lanePlanChanged = (lanes: WorkflowLanePlan[]) => {
 		try {
@@ -1941,7 +1952,14 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 				assemblyFlushTimer = undefined;
 			}
 			childController.abort("error" in outcome ? outcome.error : new Error("Workflow script completed."));
-			void drainWorkflowOperations([...steers.values(), ...hostCalls.values()].map(({ promise }) => promise)).then((drained) => {
+			// On failure, collect child exit receipts after aborting. Keep the grace periods
+			// independent so a child that ignores abort cannot block the parent indefinitely.
+			void Promise.all([
+				drainWorkflowOperations([...steers.values(), ...hostCalls.values()].map(({ promise }) => promise)),
+				"error" in outcome
+					? drainWorkflowOperations([...launches.values()].map(({ promise }) => promise), WORKFLOW_CHILD_CLEANUP_TIMEOUT_MS)
+					: true,
+			]).then(([drained]) => {
 				// Cancellation is best-effort for user-supplied host callbacks. Preserve that uncertainty
 				// in the failure rather than authorizing a retry while an operation may still be live.
 				if (!drained) {
@@ -2009,22 +2027,8 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 				assemblyFlushTimer = setTimeout(() => finish({ error }), WORKFLOW_ASSEMBLY_FLUSH_TIMEOUT_MS);
 				return;
 			}
-			for (const key of launches.keys()) {
-				if (children.has(key)) continue;
-				stoppedLaunches.add(key);
-				const started = trace.findLast((entry) => entry.operation === "run" && entry.key === key && entry.state === "started");
-				trace.push({
-					operation: "run",
-					key,
-					state: "stopped",
-					...(started?.agent ? { agent: started.agent } : {}),
-					...(started?.phase ? { phase: started.phase } : {}),
-					...(started?.label ? { label: started.label } : {}),
-					...(started?.generatedLaneKey ? { generatedLaneKey: started.generatedLaneKey } : {}),
-					error: error.message,
-				});
-			}
-			traceChanged();
+			// An abort request is not a confirmed exit. The launch promises record their
+			// actual results during finish(), including any local interruption brief.
 			finish({ error });
 		};
 		const timer = options.timeoutMs === undefined
@@ -2397,6 +2401,7 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 				const state = normalized.ok ? "completed" : normalized.stopped ? "stopped" : normalized.detached ? "detached" : "failed";
 				trace.push({ operation: "run", key, state, durationMs: Date.now() - startedAt, ...workflowStringMetadata(params), ...(generatedLaneKey ? { generatedLaneKey } : {}), ...(normalized.agent ? { agent: normalized.agent } : {}), ...(normalized.runId ? { runId: normalized.runId } : {}), ...(!normalized.ok ? { error: normalized.error ?? normalized.output } : {}) });
 				traceChanged();
+				publishLateChildExit(normalized);
 				return normalized;
 			}, (error: unknown) => {
 				const text = error instanceof Error ? error.message : String(error);
@@ -2406,6 +2411,7 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 				children.set(key, failure);
 				trace.push({ operation: "run", key, state: "failed", durationMs: Date.now() - startedAt, ...workflowStringMetadata(params), ...(generatedLaneKey ? { generatedLaneKey } : {}), error: text });
 				traceChanged();
+				publishLateChildExit(failure);
 				return failure;
 			});
 			launches.set(key, { fingerprint, promise, observed: callObserved, ...(generatedLaneKey ? { generatedLaneKey } : {}) });

@@ -237,18 +237,19 @@ Session files are stored under a per-run session directory. With `context: "fork
 
 Recovery briefs cover native foreground single launches, foreground `action: "resume"` continuations, and workflow children.
 
-When one of those children ends abnormally — a runtime/model error, an unexpected termination, or a timeout — after doing real work, the failed receipt carries one short recovery brief so the parent can decide whether to continue or correct that same child.
+When one of those children fails, times out, or is stopped, its receipt can carry a short recovery brief so the parent knows what happened and where the child left off. A stop or timeout always uses the recorded evidence, including when there is no work to report. It never starts another model request.
 
-The brief is produced by a single bounded, tool-free inference that uses the child's own effective provider/model and thinking level. There is no model switching and no fallback to the parent model: if the child's model cannot be resolved unambiguously, the deterministic evidence brief is used instead. The inference summarizes the whole run (early, middle, and late progress, validation results, failures, and blockers) from phase-bucketed evidence, and reports the interruption point from the most recent tool activity. Thinking blocks are never included, dropped evidence is marked, and the inference cannot call tools or touch the child session. The parent-language sentence in the prompt is advisory only; there is no locale detection. No claim is made about live-model summary quality.
+For other failures after real work, the brief is normally produced by a single bounded, tool-free inference that uses the child's own effective provider/model and thinking level. There is no model switching and no fallback to the parent model: if the child's model cannot be resolved unambiguously, the deterministic evidence brief is used instead. The inference summarizes the whole run (early, middle, and late progress, validation results, failures, and blockers) from phase-bucketed evidence, and reports the interruption point from the most recent tool activity. Thinking blocks are never included, dropped evidence is marked, and the inference cannot call tools or touch the child session. The parent-language sentence in the prompt is advisory only; there is no locale detection. No claim is made about live-model summary quality.
 
 Runtime identity comes from the settled child session and its recorded request metadata, including the effective thinking level after defaults and capability clamping. Model lookup is exact-only; another date/version or provider is never substituted. Continued runs include stored task requests and earlier results alongside the new execution events, under separate evidence budgets.
 
 Guards worth knowing:
 
-- A clean success, an explicit stop or interrupt, a detach receipt, parent cancellation, and a prelaunch failure produce no brief.
+- A clean success, a still-running detach receipt, and an ordinary prelaunch failure produce no brief.
 - A run governed by a `usageBudget` skips the inference and uses the deterministic evidence brief instead, so no unauthorized spend happens.
 - A model/auth failure, timeout, empty response, an errored/aborted/truncated terminal response (even with partial text), or an inference that exceeds the whole-lifecycle deadline also degrades to that deterministic brief; the child's original error, output, acceptance state, and file-only output semantics are never rewritten.
-- Parent cancellation or an explicit child interrupt during the inference aborts the agent and suppresses the late brief. Any usage the provider already reported is still preserved; the original child failure remains unchanged.
+- Cancellation during the diagnostic inference aborts that inference, reports the recorded evidence instead, and preserves any usage the provider already reported.
+- When a foreground workflow stops or times out, it waits up to five seconds for child exit receipts. If an exit is still unconfirmed, the receipt lists the child and its known identifiers. A late exit updates the retained workflow receipt and is delivered to the originating session if it is still active. A user stop or late exit notice does not start another turn.
 - The inference's measured token/cost usage is added to the child's usage and the parent aggregate exactly once. It does not add turns or tool calls.
 - The brief is separate from `finalOutput` and is also written to the child's metadata artifact.
 

@@ -97,7 +97,7 @@ test("a resumed failure brief includes the stored objective and earlier results"
 	assert.equal(prompt.match(/CURRENT_PROGRESS/g)?.length, 1);
 });
 
-test("interrupt during real execution's brief cancels inference and suppresses its result", async () => {
+test("interrupt during real execution's brief cancels inference and reports the recorded progress", async () => {
 	const interrupt = new AbortController();
 	let summarySignal;
 	const result = await run(childSession(), "Inspect the project.", {
@@ -110,6 +110,8 @@ test("interrupt during real execution's brief cancels inference and suppresses i
 		},
 	});
 	assert.equal(summarySignal.aborted, true);
-	assert.equal(result.recoveryBrief, undefined);
+	assert.equal(result.recoveryBrief?.source, "fallback");
+	assert.match(result.recoveryBrief.text, /CURRENT_PROGRESS/);
+	assert.doesNotMatch(result.recoveryBrief.text, /LATE_BRIEF/);
 	assert.equal(result.error, "Provider connection failed.");
 });

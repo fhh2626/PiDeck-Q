@@ -178,6 +178,60 @@ test("a failed resumed child receipt carries the brief and honest resume advice"
 	assert.equal(result.details.results[0].recoveryBrief.text, BRIEF_BODY);
 });
 
+test("an interrupted foreground child sends its brief to the parent", async () => {
+	const fixture = createFixture(graph, "brief-interrupted");
+	const executor = graph.createSubagentExecutor(fixture.deps);
+	resetDoubles();
+	setRunSyncBehavior(() => failedResult(fixture, { interrupted: true }));
+	const result = await executor.executePublic("call-brief-stopped", { agent: "worker", task: "inspect" }, abortSignal(), undefined, fixture.ctx);
+	assert.match(textOf(result), /Run paused after interrupt/);
+	assert.match(textOf(result), /BRIEF_BODY/);
+});
+
+test("an interrupted detached child publishes its brief without requesting another turn", async () => {
+	const fixture = createFixture(graph, "brief-detached-stop");
+	const completions = [];
+	const emit = fixture.deps.pi.events.emit;
+	fixture.deps.pi.events.emit = (event, data) => {
+		if (event === "subagent:foreground-complete") completions.push(data);
+		return emit?.(event, data);
+	};
+	const executor = graph.createSubagentExecutor(fixture.deps);
+	resetDoubles();
+	setRunSyncBehavior(() => completedResult(fixture, { detached: true, exitCode: undefined }));
+	const initial = await executor.executePublic("detached-stop", { agent: "worker", task: "inspect" }, abortSignal(), undefined, fixture.ctx);
+	assert.match(textOf(initial), /Detached before task completion/);
+	await runSyncCalls[0].options.onDetachedExit(failedResult(fixture, { interrupted: true, recoveryBrief: { text: BRIEF_BODY, source: "fallback" } }));
+	assert.equal(completions.length, 1);
+	assert.match(completions[0].summary, /BRIEF_BODY/);
+	assert.equal(completions[0].triggerTurn, false);
+});
+
+for (const cause of ["timeout", "stop"]) {
+	test(`a workflow ${cause} collects child briefs after the abort signal`, async () => {
+		const fixture = createFixture(graph, `brief-workflow-${cause}`);
+		const executor = graph.createSubagentExecutor(fixture.deps);
+		const controller = new AbortController();
+		resetDoubles();
+		setRunSyncBehavior(async ({ options }) => {
+			await new Promise((resolve) => {
+				options.signal.addEventListener("abort", resolve, { once: true });
+				if (cause === "stop") queueMicrotask(() => controller.abort(new Error("Stopped by user")));
+			});
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			return failedResult(fixture, { error: "Child exit recorded", recoveryBrief: { text: BRIEF_BODY, source: "fallback" } });
+		});
+		const result = await executor.executePublic(`call-brief-${cause}`, {
+			workflowScript: 'return await runs.all([{key:"child",agent:"worker",task:"inspect"}]);',
+			timeoutMs: cause === "timeout" ? 800 : 5000,
+		}, controller.signal, undefined, fixture.ctx);
+		assert.match(textOf(result), cause === "timeout" ? /timed out/ : /Stopped by user/);
+		assert.match(textOf(result), /Child exit recorded/);
+		assert.match(textOf(result), /BRIEF_BODY/);
+		assert.equal(result.details.results[0]?.recoveryBrief?.source, "fallback");
+	});
+}
+
 test("a workflow that catches a failed child still surfaces its brief once", async () => {
 	const fixture = createFixture(graph, "brief-workflow-all");
 	const executor = graph.createSubagentExecutor(fixture.deps);
