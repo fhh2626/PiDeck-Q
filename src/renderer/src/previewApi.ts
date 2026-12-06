@@ -507,21 +507,6 @@ export function createPreviewApi(): PiDesktopApi {
 				value: { targetSessionId: `${target.sessionId}:copy` },
 			}),
 		},
-		usageStats: {
-			detect: async () => ({
-				installed: false,
-				logPath: null,
-				recordCount: null,
-				firstRecordAt: null,
-				lastRecordAt: null,
-			}),
-			refresh: async () => ({
-				fullRescan: false,
-				parsedRecords: 0,
-				skippedLines: 0,
-			}),
-			get: async () => null as unknown as import("../../shared/types").UsageAggregated,
-		},
 		// 预览环境没有主进程：返回空配置，保存为 no-op，避免 UI 报错。
 		subagents: {
 			getSettings: async () => ({

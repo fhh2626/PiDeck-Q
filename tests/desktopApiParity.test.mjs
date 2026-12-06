@@ -131,8 +131,8 @@ test("createPiDesktopApi is a real factory over the injected transport", async (
 		readClipboardText: () => "", readClipboardHtml: () => "", readClipboardImage: () => "",
 		getPathForFile: () => "", getClipboardPaths: () => [],
 	});
-	await api.usageStats.detect();
-	assert.deepEqual(invoked, ["usage-stats:detect"], "api calls must go through the injected transport");
+	await api.system.getProcessMetrics();
+	assert.deepEqual(invoked, ["system:process-metrics"], "api calls must go through the injected transport");
 });
 
 /** 在沙箱里跑真实的 initializeNativeDesktop：transport/syncHost/浏览器全局都是替身，工厂调用被录制。 */

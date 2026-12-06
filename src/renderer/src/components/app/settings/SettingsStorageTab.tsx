@@ -8,18 +8,14 @@ import { reloadDesktopRenderer } from "../../../native/initializeNativeDesktop";
 import { SettingBox, SettingRow } from "./SettingRows";
 import { LogViewer } from "./LogViewer";
 
-/**
- * 设置分区：一级标题（加粗、text-body） + 二级内容。
- * - 默认二级内容入淡色框（boxed）；数据展示页（用量统计）传 boxed={false} 不套框；
- * - divided 用于「层次分明的页面」：与上一级之间用淡横线分隔。
- */
+/** 设置分区：标题下的内容默认置于淡色框，日志查看器等内容可直接展开。 */
 export function SettingsSection(props: {
 	title: ReactNode;
 	description?: ReactNode;
 	children?: ReactNode;
 	/** 与上一级之间用淡横线分隔（代替默认的间距分组） */
 	divided?: boolean;
-	/** 二级内容是否入淡色框（默认 true；图表类内容传 false 直接铺开） */
+	/** 二级内容是否置于淡色框，默认为 true。 */
 	boxed?: boolean;
 }) {
 	return (

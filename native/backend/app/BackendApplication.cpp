@@ -262,9 +262,6 @@ BackendApplication::BackendApplication(BackendEnvironment environment, std::uniq
         m_events.broadcast(QStringLiteral("agents:rpc-log"), QJsonArray{batch});
     };
     m_rpcLogLive = std::make_unique<rpclog::LiveBuffer>(std::move(rpcLogLiveDeps), this);
-    m_usageStats = std::make_unique<usage::Service>(
-        m_environment.userDataDir, m_environment.agentDir);
-    m_services.usageStats = m_usageStats.get();
 
     m_services.marketEndpoints = QJsonObject{
         {QStringLiteral("promptStore"), qEnvironmentVariable("PIDECK_PROMPT_STORE_BASE")},
@@ -535,7 +532,6 @@ void BackendApplication::registerChannels()
     registerOsChannels(m_registry, m_services);
     registerSystemChannels(m_registry, m_services);
     registerLogChannels(m_registry, m_services);
-    registerUsageChannels(m_registry, m_services);
 }
 
 bool BackendApplication::start()
