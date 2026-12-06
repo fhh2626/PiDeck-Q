@@ -359,6 +359,29 @@ if (!executable) {
 		const prompt = (session, sessionId, text, requestId) =>
 			session.invoke("sessions:send-prompt", [{ sessionId, requestId, message: text }]);
 
+		/** Read the session's pending web dialogs after a successful poll. */
+		const pendingUi = async (session, sessionId) => {
+			const state = await api(session.port, "/api/state");
+			assert.equal(state.status, 200, state.body);
+			return state.json.pendingUiRequests.filter((entry) => entry.sessionId === sessionId);
+		};
+
+		/** Wait for a Pi dialog to arrive in the same snapshot the web client reads. */
+		const waitForPending = async (session, sessionId, requestId) => {
+			const deadline = Date.now() + 10_000;
+			while (Date.now() < deadline) {
+				const pending = (await pendingUi(session, sessionId)).find((entry) => entry.requestId === requestId);
+				if (pending) return pending;
+				await sleep(50);
+			}
+			throw new Error(`pending UI request ${requestId} never appeared`);
+		};
+
+		/** The web client replies using the identity in /api/state, not runtime activation. */
+		const replyTo = ({ sessionId, requestId, agentId, runtimeGeneration }, response) => ({
+			sessionId, requestId, agentId, runtimeGeneration, response,
+		});
+
 		test("POST /api/chat streams AI SDK v1 frames while the turn is still running", async (t) => {
 			const scenario = {
 				turns: [{
@@ -744,7 +767,7 @@ if (!executable) {
 						ack: true,
 						events: [
 							{ delayMs: 0, event: { type: "agent_start" } },
-							{ delayMs: 10, event: { type: "extension_ui_request", id: "ask-2", method: "select", title: batchTitle } },
+							{ delayMs: 10, event: { type: "extension_ui_request", id: "ask-2", method: "input", title: batchTitle, placeholder: "__piDeckBatchAsk__" } },
 						],
 					},
 				],
@@ -752,19 +775,8 @@ if (!executable) {
 			const session = await start(t, { scenario });
 			const { record, target } = await activate(session, `ask-${Date.now()}`);
 
-			const waitForPending = async (requestId, timeoutMs = 10_000) => {
-				const deadline = Date.now() + timeoutMs;
-				while (Date.now() < deadline) {
-					const state = await api(session.port, "/api/state");
-					const pending = (state.json.pendingUiRequests ?? []).find((entry) => entry.requestId === requestId);
-					if (pending) return pending;
-					await sleep(50);
-				}
-				throw new Error(`pending UI request ${requestId} never appeared`);
-			};
-
 			await prompt(session, record.id, "ask me", "req-ask-1");
-			const pending = await waitForPending("ask-1");
+			const pending = await waitForPending(session, record.id, "ask-1");
 			assert.equal(pending.method, "input");
 			assert.equal(pending.sessionId, record.id);
 			assert.equal(pending.placeholder, "your name");
@@ -778,12 +790,16 @@ if (!executable) {
 			assert.equal(stale.status, 409, stale.body);
 			assert.equal(stale.json.code, "webError.runtimeTargetRequired");
 
+			const answer = replyTo(pending, { value: "Ada" });
 			const answered = await api(session.port, "/api/ui-response", {
 				method: "POST",
-				body: { ...target, requestId: "ask-1", response: { value: "Ada" } },
+				body: answer,
 			});
 			assert.equal(answered.status, 200, answered.body);
 			assert.deepEqual(answered.json, { ok: true });
+			assert.equal(pending.agentId, target.agentId);
+			assert.equal(pending.runtimeGeneration, target.runtimeGeneration);
+			assert.deepEqual(await pendingUi(session, record.id), []);
 			// HTTP success acknowledges the queued stdio write. Observe its consumer
 			// before asserting traffic, since the separate Pi process can still be scheduled later.
 			await waitFor(() => session.fake.commands().some((entry) => entry.command === "extension_ui_response"
@@ -798,21 +814,22 @@ if (!executable) {
 			// and pi would silently ignore a second response.
 			const duplicate = await api(session.port, "/api/ui-response", {
 				method: "POST",
-				body: { ...target, requestId: "ask-1", response: { value: "Ada" } },
+				body: answer,
 			});
 			assert.equal(duplicate.status, 409, duplicate.body);
 			assert.equal(duplicate.json.code, "webError.runtimeTargetRequired");
 
 			// The batch envelope is exposed with its questions and answered the same way.
 			await prompt(session, record.id, "batch please", "req-ask-2");
-			const batch = await waitForPending("ask-2");
+			const batch = await waitForPending(session, record.id, "ask-2");
 			assert.equal(batch.method, "batch_ask");
 			assert.equal(batch.batchQuestions.length, 1);
 			assert.equal(batch.batchQuestions[0].id, "q1");
-			const batchAnswer = { value: { answers: [{ id: "q1", value: "b" }] } };
+			// Pi's input dialog requires one string, with the batch answers encoded as JSON.
+			const batchValue = JSON.stringify({ answers: [{ id: "q1", type: "select", value: "b", label: "b", wasCustom: false }] });
 			const answeredBatch = await api(session.port, "/api/ui-response", {
 				method: "POST",
-				body: { ...target, requestId: "ask-2", response: batchAnswer },
+				body: replyTo(batch, { value: batchValue }),
 			});
 			assert.equal(answeredBatch.status, 200, answeredBatch.body);
 			await waitFor(() => session.fake.commands().some((entry) => entry.command === "extension_ui_response"
@@ -821,7 +838,49 @@ if (!executable) {
 				.commands()
 				.filter((entry) => entry.command === "extension_ui_response" && entry.payload.id === "ask-2");
 			assert.equal(sentBatch.length, 1);
-			assert.deepEqual(sentBatch[0].payload.value, batchAnswer.value);
+			assert.deepEqual(sentBatch[0].payload, { type: "extension_ui_response", id: "ask-2", value: batchValue });
+		});
+
+		test("restarting a runtime removes its web dialog and an old answer cannot target a reused request ID", async (t) => {
+			const requestId = "ask-restart";
+			const session = await start(t, { scenario: { turns: [{
+				ack: true,
+				events: [
+					{ event: { type: "agent_start" } },
+					{ event: { type: "extension_ui_request", id: requestId, method: "input", title: "Name?" } },
+				],
+			}] } });
+			const { record, target } = await activate(session, "ask-restart");
+			await prompt(session, record.id, "ask before restart", "prompt-before-restart");
+			const before = await waitForPending(session, record.id, requestId);
+			const oldAnswer = replyTo(before, { value: "old runtime answer" });
+
+			const restarted = await session.invoke("sessions:runtime-restart", [target]);
+			assert.equal(restarted.payload.result?.ok, true, JSON.stringify(restarted.payload));
+			assert.deepEqual(await pendingUi(session, record.id), []);
+
+			// The replacement fake Pi uses the same id on its first turn. Only its own
+			// binding may answer or cancel it; an old tab might still display the first dialog.
+			await prompt(session, record.id, "ask after restart", "prompt-after-restart");
+			const after = await waitForPending(session, record.id, requestId);
+			const next = restarted.payload.result.value.runtime;
+			assert.notEqual(after.runtimeGeneration, before.runtimeGeneration);
+			assert.equal(after.runtimeGeneration, next.runtimeGeneration);
+			assert.equal(after.agentId, next.agentId);
+			const stale = await api(session.port, "/api/ui-response", { method: "POST", body: oldAnswer });
+			assert.equal(stale.status, 409, stale.body);
+			assert.deepEqual(await pendingUi(session, record.id), [after]);
+
+			const cancelled = await api(session.port, "/api/ui-response", {
+				method: "POST", body: replyTo(after, { cancelled: true }),
+			});
+			assert.equal(cancelled.status, 200, cancelled.body);
+			assert.deepEqual(await pendingUi(session, record.id), []);
+			await waitFor(() => session.fake.commands().some((entry) => entry.command === "extension_ui_response"
+				&& entry.payload.id === requestId && entry.payload.cancelled === true), 10_000, "Pi receives the cancellation");
+			const responses = session.fake.commands().filter((entry) => entry.command === "extension_ui_response"
+				&& entry.payload.id === requestId);
+			assert.deepEqual(responses.map((entry) => entry.payload), [{ type: "extension_ui_response", id: requestId, cancelled: true }]);
 		});
 
 		test("the stream endpoint enforces auth, and stopping the service closes open streams", async (t) => {

@@ -204,7 +204,7 @@ QStringList Coordinator::activatingSessions() const
 void Coordinator::observeUiRequest(const Target &target, const AgentSession::PendingUi &request)
 {
     const QString key = deliveryKey(target.sessionId, request.requestId);
-    m_pendingUi.insert(key, request);
+    m_pendingUi.insert(key, PendingUiEntry{target, request});
     // A non-focused session asking a question must notify: the user is looking at
     // another session and would otherwise never see the prompt. SessionRuntimeCoordinator
     // does this before delegating the toast to AgentManager, which owns the settings gate
@@ -263,12 +263,15 @@ void Coordinator::clearPendingUi(const QString &sessionId)
 QJsonArray Coordinator::pendingUiRequests(const QString &sessionId) const
 {
     QJsonArray items;
-    const QString prefix = sessionId + QLatin1Char('\0');
-    for (auto iterator = m_pendingUi.constBegin(); iterator != m_pendingUi.constEnd(); ++iterator) {
-        if (!iterator.key().startsWith(prefix)) continue;
-        const AgentSession::PendingUi &pending = iterator.value();
+    Target current;
+    if (!m_bindings.targetForSession(sessionId, &current)) return items;
+    for (const PendingUiEntry &entry : m_pendingUi) {
+        if (!(entry.owner == current)) continue;
+        const AgentSession::PendingUi &pending = entry.request;
         QJsonObject item{
-            {QStringLiteral("sessionId"), sessionId},
+            {QStringLiteral("sessionId"), entry.owner.sessionId},
+            {QStringLiteral("agentId"), entry.owner.agentId},
+            {QStringLiteral("runtimeGeneration"), entry.owner.runtimeGeneration},
             {QStringLiteral("requestId"), pending.requestId},
             {QStringLiteral("method"), pending.method},
             {QStringLiteral("title"), pending.title},
