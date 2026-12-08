@@ -15,6 +15,8 @@ test("WebFetch: real registered tool parameter check and execution behavior", as
 	const tool = extensions.find((e) => e.tools.has("webfetch")).tools.get("webfetch").definition;
 
 	const originalFetch = globalThis.fetch;
+	const originalNoProxy = process.env.no_proxy;
+	process.env.no_proxy = "*";
 	try {
 		// 1. null / 省略参数返回正文（执行前先通过真实 realSchema 参数校验）
 		const nullParams = {
@@ -234,5 +236,7 @@ test("WebFetch: real registered tool parameter check and execution behavior", as
 		assert.equal(resScriptLast.details.truncated, false);
 	} finally {
 		globalThis.fetch = originalFetch;
+		if (originalNoProxy == null) delete process.env.no_proxy;
+		else process.env.no_proxy = originalNoProxy;
 	}
 });

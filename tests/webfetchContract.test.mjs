@@ -27,6 +27,8 @@ async function loadWebFetchTool(entryPath) {
 /** 以假 fetch 提供页面内容，避免真实网络；调用结束后必须还原 globalThis.fetch。 */
 async function withFakeFetch(handler, run) {
 	const original = globalThis.fetch;
+	const originalNoProxy = process.env.no_proxy;
+	process.env.no_proxy = "*";
 	const requested = [];
 	globalThis.fetch = async (url) => {
 		requested.push(String(url));
@@ -36,6 +38,8 @@ async function withFakeFetch(handler, run) {
 		return await run(requested);
 	} finally {
 		globalThis.fetch = original;
+		if (originalNoProxy == null) delete process.env.no_proxy;
+		else process.env.no_proxy = originalNoProxy;
 	}
 }
 

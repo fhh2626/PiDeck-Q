@@ -35,6 +35,10 @@ Disable the built-in optimization framework in pi settings:
 
 User settings live at `~/.pi/agent/settings.json`; project settings live at `<cwd>/.pi/settings.json` and override user settings.
 
+PiDeck's bundled WebFetch supports `socks5h://` in the Pi process environment. With original Pi, put the SOCKS URL in `ALL_PROXY` and leave `HTTP_PROXY` and `HTTPS_PROXY` unset when using this configuration. Original Pi can reject a SOCKS URL in the HTTP proxy variables during startup, before any extension runs. A scheme-specific proxy takes precedence over `ALL_PROXY` if both are set. This WebFetch setting does not enable SOCKS support for model requests in a host that does not already support it.
+
+WebFetch sends the destination hostname to the SOCKS5 proxy for DNS resolution, honors `NO_PROXY`, and reports proxy failures without retrying directly. Direct requests and ordinary HTTP proxy requests still use the runtime's default `fetch`.
+
 ## Reddit limitations
 
 Reddit optimization applies to public `reddit.com/r/.../comments/...` permalinks. Successful RSS-based results are cached in memory by post ID for one hour, so tracking parameters and comment permalinks do not trigger duplicate fetches during the session. Rate-limited fallback results use a short cache lifetime so RSS can be retried later.

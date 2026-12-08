@@ -9,6 +9,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { Readability } from "@mozilla/readability";
 import { DOMParser, parseHTML } from "linkedom";
 import TurndownService from "turndown";
+import { discardWebfetchBody, fetchForWebfetch } from "./proxyFetch.mjs";
 //#region ../utils/src/paths.ts
 function getPiLabGlobalDir(home = homedir()) {
 	return join(home, ".pi", "agent", "pi-lab");
@@ -238,7 +239,7 @@ function extForContentType(contentType) {
 async function fetchUrl(normalizedUrl, tempDir, signal, maxRedirects = 10) {
 	let currentUrl = normalizedUrl;
 	for (let hop = 0; hop <= maxRedirects; hop++) {
-		const response = await fetch(currentUrl, {
+		const response = await fetchForWebfetch(currentUrl, {
 			signal,
 			redirect: "manual",
 			headers: {
@@ -248,6 +249,7 @@ async function fetchUrl(normalizedUrl, tempDir, signal, maxRedirects = 10) {
 		});
 		if (response.status >= 300 && response.status < 400) {
 			const location = response.headers.get("location");
+			await discardWebfetchBody(response, signal);
 			if (!location) throw new Error(`Redirect ${response.status} with no Location header`);
 			let redirectUrl;
 			try {
@@ -265,7 +267,10 @@ async function fetchUrl(normalizedUrl, tempDir, signal, maxRedirects = 10) {
 				statusCode: response.status
 			};
 		}
-		if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+		if (!response.ok) {
+			await discardWebfetchBody(response, signal);
+			throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+		}
 		const baseContentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
 		if (isTextContentType(baseContentType)) return {
 			type: "text",
@@ -712,7 +717,7 @@ function renderRedditMarkdown(url, rss, embed, oembed, rssAttempt) {
 	}
 	return lines.join("\n").trim();
 }
-async function fetchRedditPost(rawUrl, signal, fetcher = fetch, now = Date.now()) {
+async function fetchRedditPost(rawUrl, signal, fetcher = fetchForWebfetch, now = Date.now()) {
 	const url = parseRedditPostUrl(rawUrl);
 	if (!url) throw new Error(`Not a supported Reddit post URL: ${rawUrl}`);
 	const rssAttempt = await fetchText(url.rssUrl, signal, fetcher);
