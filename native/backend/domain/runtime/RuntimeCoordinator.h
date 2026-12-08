@@ -609,7 +609,12 @@ private:
     QHash<QString, std::function<void(bool)>> m_compactProjectionExits;
     quint64 m_nextProjectionTicket = 0;
     QHash<QString, DeliveryEntry> m_delivery;
-    QHash<QString, AgentSession::PendingUi> m_pendingUi;
+    /** Keep the originating binding so a dialog is never attributed to a replacement runtime. */
+    struct PendingUiEntry {
+        Target owner;
+        AgentSession::PendingUi request;
+    };
+    QHash<QString, PendingUiEntry> m_pendingUi;
     QHash<QString, QVector<std::function<void(std::function<void()>)>>> m_historyTails;
     /** Keep committed edits pending until a projection actually includes them. */
     struct HistoryMutationRevision {

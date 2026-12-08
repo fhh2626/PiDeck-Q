@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT" />
   <img src="https://img.shields.io/badge/Qt-6-41cd52" alt="Qt 6" />
   <img src="https://img.shields.io/badge/React-19-61dafb" alt="React 19" />
-  <img src="https://img.shields.io/badge/version-0.5.1-yellow" alt="Version 0.5.1" />
+  <img src="https://img.shields.io/badge/version-0.5.2-yellow" alt="Version 0.5.2" />
 </p>
 
 ## Overview
@@ -33,6 +33,10 @@ PiDeck-Q focuses on a lightweight desktop for the original Pi Agent and Pi-Bolt.
 - Significantly improves the responsiveness and interaction performance of the native interface.
 - Removes telemetry.
 - Supports in-context tool trimming and Codex-like context compression.
+
+## Windows setup
+
+Download the portable ZIP from [GitHub Releases](https://github.com/fhh2626/PiDeck-Q/releases), extract it, and run `PiDeck-Q.exe`. The Windows x64 build requires Microsoft Edge WebView2 Runtime and the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
 
 ## Screenshots
 

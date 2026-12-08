@@ -550,7 +550,7 @@ void Coordinator::uiResponse(const QJsonObject &input, std::function<void(QJsonO
     }
     const QString key = deliveryKey(sessionId, requestId);
     const auto pending = m_pendingUi.constFind(key);
-    if (pending == m_pendingUi.constEnd()) {
+    if (pending == m_pendingUi.constEnd() || !(pending->owner == Target{sessionId, agentId, generation})) {
         done(errorResult(CommandError::of(errorcode::kMessageNotFound,
                                           QStringLiteral("Session UI request is not pending"))));
         return;

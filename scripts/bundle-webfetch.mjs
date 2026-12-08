@@ -59,6 +59,8 @@ export async function bundleWebfetch({ projectRoot = process.cwd() } = {}) {
 		write: false,
 		external: [...ALLOWED_EXTERNALS],
 		mainFields: ["module", "main"],
+		// Bundled CommonJS dependencies still need require for Node built-ins.
+		banner: { js: 'import { createRequire as createWebFetchRequire } from "node:module"; var require = typeof require === "function" ? require : createWebFetchRequire(import.meta.url);' },
 		plugins: [inlinedDependenciesPlugin],
 	});
 

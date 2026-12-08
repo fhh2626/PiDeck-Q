@@ -58,6 +58,14 @@ Qt ↔ Sidecar uses local TCP with length-prefixed JSON. Renderer ↔ Sidecar us
 
 Xmake and `scripts/stage-extension-dependencies.mjs` stage Qt, the renderer, extension resources and the C++ backend. `npm run pack` and `scripts/verify-pack-stage.mjs` share `PIDECK_STAGE_DIR`, which defaults to `release/win-unpacked`. The package contains no Node business backend or bundled Node interpreter.
 
+## Publish a Windows ZIP with GitHub Actions
+
+Once the workflow is on the default branch (`main`), open **Actions → Release Windows ZIP → Run workflow**. Leave `publish` unchecked to build a preview on `main` or on `native2` if it contains the workflow. The ZIP appears under the run's Artifacts without creating a tag or release.
+
+A preview runs `npm test` and then `npm run pack`. It takes the base version from the selected commit's `package.json`. If a tag or release already uses that version, it adds the next rebuild number, such as `0.5.1.1` after `0.5.1`. The suffix applies to the tag, `PiDeck-Q-<version>-win.zip`, and the native build version. The committed manifest and lockfile stay unchanged. To verify the package, extract it and run `PiDeck-Q.exe` on a Windows machine with WebView2 Runtime and the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
+
+To publish, dispatch from `main`, enable `publish`, enter `preview_run_id`, the tested ZIP's `zip_sha256` (shown in the preview summary), and `release_notes`. Enable `prerelease` if appropriate. The publish job verifies and uploads that exact ZIP without rebuilding. If `main` has advanced or the tag is taken, build and test a fresh preview. A failed upload may leave the reserved tag, and GitHub CLI may remove its draft. Inspect the release before retrying. Configure repository rules to block updates or deletion of published version tags.
+
 ## Pi regular expression compatibility
 
 PiDeck supports Pi Agent running on Node.js 22.19.0 or later. Run the full test suite on the repository's Node.js 24.19.0. When changing the security regex validator or upgrading `regexpp`, install dependencies with Node 24, then run these targeted checks with Node 22.19.0:

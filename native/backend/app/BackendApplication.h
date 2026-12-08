@@ -27,7 +27,6 @@
 #include "market/XuePrompts.h"
 #include "prompts/PromptManager.h"
 #include "skills/SkillManager.h"
-#include "usage/UsageService.h"
 
 #include <QJsonObject>
 #include <QObject>
@@ -165,7 +164,6 @@ private:
     std::unique_ptr<applog::Store> m_appLog;
     std::unique_ptr<rpclog::Store> m_rpcLog;
     std::unique_ptr<rpclog::LiveBuffer> m_rpcLogLive;
-    std::unique_ptr<usage::Service> m_usageStats;
     std::unique_ptr<RendererHttpServer> m_server;
     /**
      * Renderer recovery: the heartbeat watchdog reloads a page whose timers stopped, and

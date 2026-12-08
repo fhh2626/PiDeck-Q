@@ -27,7 +27,6 @@
 @import "./styles/surfaces.css" layer(legacy);
 @import "./styles/integrations.css" layer(legacy);
 @import "./styles/workspace.css" layer(legacy);
-@import "./styles/usageStats.css" layer(legacy);
 @import "./styles/tailwind.css";
 /* Streamdown 官方 utility 皮 → 必须同层后写才能压掉双层边框 / sticky 动作条 */
 @import "./styles/streamdownChrome.css" layer(utilities);

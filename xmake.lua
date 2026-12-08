@@ -153,8 +153,7 @@ target("PiDeckBackend")
                     "native/backend/domain/scratchpad", "native/backend/domain/subagents",
                     "native/backend/domain/prompts", "native/backend/domain/skills",
                     "native/backend/domain/extensions", "native/backend/domain/market",
-                    "native/backend/domain/logs", "native/backend/domain/usage",
-                    "native/backend/domain/wsl",
+                    "native/backend/domain/logs", "native/backend/domain/wsl",
                     "native/backend/pi", "native/backend/process", "native/backend/transport")
 
     if is_plat("windows") then

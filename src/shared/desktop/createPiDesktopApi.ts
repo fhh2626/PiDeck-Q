@@ -486,20 +486,6 @@ const api = {
 				}>
 			>,
 	},
-	usageStats: {
-		detect: () =>
-			transport.invoke(ipcChannels.usageStatsDetect) as Promise<
-				import("../types").UsageStatsDetectResult
-			>,
-		refresh: () =>
-			transport.invoke(ipcChannels.usageStatsRefresh) as Promise<
-				import("../types").UsageStatsRefreshResult
-			>,
-		get: () =>
-			transport.invoke(ipcChannels.usageStatsGet) as Promise<
-				import("../types").UsageAggregated
-			>,
-	},
 	// 子代理偏好：落盘在 pi settings.json 的 subagents 块，扩展侧消费同一份配置。
 	subagents: {
 		getSettings: (projectId?: string) =>

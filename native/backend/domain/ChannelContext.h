@@ -27,7 +27,6 @@ namespace extensions { class Manager; }
 namespace xueprompts { class Manager; }
 namespace applog { class Store; }
 namespace rpclog { class Store; }
-namespace usage { class Service; }
 namespace runtime { class Coordinator; }
 namespace terminal { class Manager; }
 namespace appfocus { class Queue; }
@@ -100,8 +99,6 @@ struct ChannelServices {
     applog::Store *appLog = nullptr;
     /** RPC traffic log (`rpc-logs:*`). */
     rpclog::Store *rpcLog = nullptr;
-    /** pi-tracker usage analytics (`usage-stats:*`). */
-    usage::Service *usageStats = nullptr;
     /**
      * Remote catalogue base URLs (`promptStore`, `skillHub`).
      *
@@ -286,6 +283,3 @@ void registerSystemChannels(ChannelRegistry &registry, ChannelServices &services
 
 /** `logs:*`, `renderer:log` and `rpc-logs:*`. */
 void registerLogChannels(ChannelRegistry &registry, ChannelServices &services);
-
-/** `usage-stats:detect`, `usage-stats:refresh` and `usage-stats:get`. */
-void registerUsageChannels(ChannelRegistry &registry, ChannelServices &services);

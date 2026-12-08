@@ -32,6 +32,7 @@ async function setup(host, save = async () => true, options = {}) {
 	}).useVisionBridgeDraft : () => ({ draft: null, dirty: false, saving: false, save: async () => true, reset() {}, getEditRevision: () => 0 });
 	let settings = { gitCommitMessageProvider: "", gitCommitMessageModel: "", favoriteModels: [], uiFontSize: null, chatFontSize: null, inputFontSize: null };
 	let mounted;
+	const storage = new Map([["pideck-settings-last-tab", options.lastTab ?? "common"]]);
 	const { SettingsModal } = host.load("src/renderer/src/components/app/SettingsModal.tsx", {
 		stubs: {
 			"../../atoms/model-atoms": atoms,
@@ -46,7 +47,10 @@ async function setup(host, save = async () => true, options = {}) {
 			"../ui-shadcn/dialog": primitive("Dialog", "DialogClose", "DialogContent", "DialogHeader", "DialogTitle"),
 			"../ui-shadcn/alert-dialog": primitive("AlertDialog", "AlertDialogAction", "AlertDialogCancel", "AlertDialogContent", "AlertDialogDescription", "AlertDialogFooter", "AlertDialogHeader", "AlertDialogTitle"),
 		},
-		globals: { localStorage: { getItem: () => "common", setItem() {} } },
+		globals: { localStorage: {
+			getItem: (key) => storage.get(key) ?? null,
+			setItem: (key, value) => storage.set(key, value),
+		} },
 	});
 	const open = async () => {
 		if (mounted) await mounted.unmount();
@@ -60,10 +64,11 @@ async function setup(host, save = async () => true, options = {}) {
 	await open();
 	const common = () => nodes(mounted.result(), (node) => typeof node.props?.onPickGitModel === "function")[0].props;
 	const button = (label) => nodes(mounted.result(), (node) => node.type === "Button" && node.props.children === label)[0];
+	const tabNodes = (type) => nodes(mounted.result(), (node) => node.type === type);
 	return {
-		store, atoms, writes, closes, open, common, button,
+		store, atoms, writes, closes, open, common, button, tabNodes,
 		vision: () => nodes(mounted.result(), (node) => typeof node.props?.configDir === "string" && typeof node.props?.onChange === "function")[0].props,
-		tab: (value) => host.act(async () => nodes(mounted.result(), (node) => node.type === "Tabs")[0].props.onValueChange(value)),
+		tab: (value) => host.act(async () => tabNodes("Tabs")[0].props.onValueChange(value)),
 		startSaveAndClose: async () => {
 			await host.act(async () => nodes(mounted.result(), (node) => node.type === "Dialog")[0].props.onOpenChange(false));
 			await host.act(async () => { void nodes(mounted.result(), (node) => node.type === "AlertDialogAction" && node.props.children === "settings.saveAndClose")[0].props.onClick(); });
@@ -78,6 +83,20 @@ async function setup(host, save = async () => true, options = {}) {
 		startSave: () => host.act(async () => { void button("common.save").props.onClick(); }),
 	};
 }
+
+test("a saved Usage Stats tab falls back to Common and a valid selection persists on reopen", async () => {
+	await withHookHost(async (host) => {
+		const env = await setup(host, undefined, { lastTab: "usage" });
+		assert.equal(env.tabNodes("Tabs")[0].props.value, "common");
+		assert.deepEqual(env.tabNodes("TabsContent").map((node) => node.props.value), ["common"]);
+		assert.ok(!env.tabNodes("TabsTrigger").some((node) => node.props.value === "usage"));
+
+		await env.tab("process");
+		await env.open();
+		assert.equal(env.tabNodes("Tabs")[0].props.value, "process");
+		assert.deepEqual(env.tabNodes("TabsContent").map((node) => node.props.value), ["process"]);
+	});
+});
 
 test("a Git model reselected in native survives saving and reopening after its WSL identity was deleted", async () => {
 	await withHookHost(async (host) => {

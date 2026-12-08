@@ -69,16 +69,11 @@ export interface RecoveryBriefTriggerInput {
 	turns: number;
 }
 
-/**
- * A brief is worth generating only when the child ended abnormally AFTER doing
- * real work. Success, explicit stop/interrupt, a still-live detach receipt,
- * parent cancellation, and prelaunch failures all stay silent.
- */
+/** An explicit stop must report even an empty checkpoint; silent success and live detach receipts stay unchanged. */
 export function shouldGenerateRecoveryBrief(input: RecoveryBriefTriggerInput): boolean {
-	if (input.aborted) return false;
-	if (input.stopped || input.interrupted) return false;
 	if (input.detached) return false;
-	const abnormal = input.exitCode !== 0 || Boolean(input.error) || input.timedOut === true;
+	if (input.aborted || input.stopped || input.interrupted || input.timedOut) return true;
+	const abnormal = input.exitCode !== 0 || Boolean(input.error);
 	if (!abnormal) return false;
 	return input.messageCount > 0 || input.toolCount > 0 || input.turns > 0;
 }
@@ -210,7 +205,7 @@ export function recoveryBriefRequest(
 		...(options.runtime.thinking ? { thinking: options.runtime.thinking } : {}),
 	} : result;
 	// Keep earlier work available to the summary without changing task output or
-	// paying to flatten all attempts for successful/cancelled/detached runs.
+	// paying to flatten all attempts for successful or detached runs.
 	const messages = options.attemptMessages && options.attemptMessages.length > 1
 		&& shouldGenerateRecoveryBrief(triggerInputFor(result, options.signal?.aborted === true, options.detached === true))
 		? options.attemptMessages.flat()
@@ -384,25 +379,29 @@ function errorMessage(error: unknown): string {
  * Produce the brief for a finished child. The caller owns attaching the result;
  * nothing here mutates `result`.
  *
- * Cancellation during inference suppresses the late brief but still returns any
- * usage the generator managed to report before it was aborted.
+ * Cancellation suppresses model inference, not the local evidence brief. If a
+ * request was already in flight, retain any usage it reports during cancellation.
  */
 export async function applyRecoveryBrief(input: ApplyRecoveryBriefInput): Promise<RecoveryBriefApplication> {
 	const { result } = input;
-	if (!shouldGenerateRecoveryBrief(triggerInputFor(result, input.aborted === true, input.detached === true))) return {};
+	const cancelled = () => input.aborted === true || input.signal?.aborted === true;
+	if (!shouldGenerateRecoveryBrief(triggerInputFor(result, cancelled(), input.detached === true))) return {};
 
-	// Cancellation wins over everything: never start an inference the parent
-	// already walked away from (and never build evidence for it either).
-	if (input.aborted || input.signal?.aborted) return {};
-
-	// Evidence is rendered only after the trigger guard, so a successful child
-	// never pays for the timeline flatten and phase render.
+	// Never start a new model request after stop/timeout. The events already
+	// recorded by the child are enough to report its last known progress.
 	const evidence = buildRecoveryBriefEvidence(input.evidenceInput);
-	const fallback = (reason: string, usage?: RecoveryBriefUsage): RecoveryBrief =>
-		briefWithSource(result, deterministicRecoveryBrief(evidence), "fallback", {
+	const fallback = (reason: string, usage?: RecoveryBriefUsage, termination?: string): RecoveryBrief =>
+		briefWithSource(result, deterministicRecoveryBrief(termination ? {
+			...evidence, terminationInfo: `${termination}\n${evidence.terminationInfo}`,
+		} : evidence), "fallback", {
 			reason,
 			...(usage ? { usage } : {}),
 		});
+	const cancellationFallback = (usage?: RecoveryBriefUsage) => fallback("cancelled", usage, "- The run received a cancellation signal.");
+	if (result.timedOut) return { brief: fallback("run-timeout", undefined, "- The child run timed out.") };
+	if (result.stopped) return { brief: fallback("stopped", undefined, "- The child run was stopped.") };
+	if (result.interrupted) return { brief: fallback("interrupted", undefined, "- The child run was interrupted.") };
+	if (cancelled()) return { brief: cancellationFallback() };
 
 	// A configured usage budget means extra spend is not authorized; the
 	// deterministic brief is the honest option.
@@ -436,11 +435,10 @@ export async function applyRecoveryBrief(input: ApplyRecoveryBriefInput): Promis
 
 		if (outcome.kind === "aborted") {
 			controller.abort();
-			// Give the generator one bounded grace window to report usage it
-			// already spent; the brief itself is suppressed.
+			// Allow outstanding billing to settle without relying on model output.
 			const late = await raceWithDeadline(generatorPromise, RECOVERY_BRIEF_ABORT_USAGE_GRACE_MS);
 			const usage = late.kind === "value" ? late.value.usage : undefined;
-			return usage ? { usage } : {};
+			return { brief: cancellationFallback(usage), ...(usage ? { usage } : {}) };
 		}
 		if (outcome.kind === "timeout") {
 			controller.abort();
@@ -448,7 +446,7 @@ export async function applyRecoveryBrief(input: ApplyRecoveryBriefInput): Promis
 			const late = await raceWithDeadline(generatorPromise, RECOVERY_BRIEF_ABORT_USAGE_GRACE_MS);
 			const usage = late.kind === "value" ? late.value.usage : undefined;
 			return {
-				...(input.signal?.aborted ? {} : { brief: fallback("deadline-exceeded", usage) }),
+				brief: cancelled() ? cancellationFallback(usage) : fallback("deadline-exceeded", usage),
 				...(usage ? { usage } : {}),
 			};
 		}
@@ -457,10 +455,10 @@ export async function applyRecoveryBrief(input: ApplyRecoveryBriefInput): Promis
 		}
 
 		const generated = outcome.value;
-		// The parent may have cancelled while the generator was unwinding; a late
-		// brief must never be attached after cancellation.
-		if (input.aborted || input.signal?.aborted) {
-			return generated.usage ? { usage: generated.usage } : {};
+		// Cancellation can race with the model's last response. Prefer the
+		// local brief in that case and keep the reported usage.
+		if (cancelled()) {
+			return { brief: cancellationFallback(generated.usage), ...(generated.usage ? { usage: generated.usage } : {}) };
 		}
 		if (generated.ok === false) {
 			return {

@@ -349,10 +349,4 @@ export const ipcChannels = {
 	pickBackgroundImage: "backgrounds:pick",
 	/** 删除背景图文件 */
 	removeBackgroundImage: "backgrounds:remove",
-
-	// ===== 用量统计（usage-stats） =====
-	usageStatsDetect: "usage-stats:detect",
-	usageStatsRefresh: "usage-stats:refresh",
-	usageStatsGet: "usage-stats:get",
-
 } as const;

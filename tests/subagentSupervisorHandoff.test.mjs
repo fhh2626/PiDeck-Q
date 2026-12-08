@@ -82,6 +82,8 @@ for (const ending of ["timeout", "interrupt", "stop", "session-change"]) {
 		const fixture = createFixture(graph, ending);
 		const events = eventsFor();
 		fixture.deps.pi.events = events;
+		const notices = [];
+		fixture.deps.pi.sendMessage = (message, options) => notices.push({ message, options });
 		const executor = graph.createSubagentExecutor(fixture.deps);
 		let child;
 		resetDoubles();
@@ -92,20 +94,21 @@ for (const ending of ["timeout", "interrupt", "stop", "session-change"]) {
 		});
 		const owner = new AbortController();
 		let expireWorkflow;
-		if (ending === "timeout") {
-			const realSetTimeout = globalThis.setTimeout;
-			let heldTimer;
-			// Fire the configured deadline after the actual handoff. A real 150 ms
-			// deadline can expire during worker startup under the full test load.
-			t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
-				if (delay !== 150) return realSetTimeout(callback, delay, ...args);
-				assert.equal(expireWorkflow, undefined, "one workflow deadline is expected");
-				heldTimer = realSetTimeout(() => {}, 30_000);
-				expireWorkflow = () => { clearTimeout(heldTimer); callback(...args); };
-				return heldTimer;
-			});
-			t.after(() => clearTimeout(heldTimer));
-		}
+		let expireExitGrace;
+		const realSetTimeout = globalThis.setTimeout;
+		const heldTimers = [];
+		// Fire both clocks by hand so the test can check ownership before and
+		// after the exit grace without depending on worker startup latency.
+		t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+			if (delay !== 5000 && !(delay === 150 && ending === "timeout")) return realSetTimeout(callback, delay, ...args);
+			const timer = realSetTimeout(() => {}, 30_000);
+			heldTimers.push(timer);
+			const expire = () => { clearTimeout(timer); callback(...args); };
+			if (delay === 5000) expireExitGrace = expire;
+			else expireWorkflow = expire;
+			return timer;
+		});
+		t.after(() => heldTimers.forEach(clearTimeout));
 		const initial = await executor.executePublic("ending-wf", {
 			workflowScript: 'await runs.run("first", { agent: "worker", task: "first stage", async: false, acceptance: false }); return runs.run("second", { agent: "worker", task: "must not start", async: false });',
 			async: false, output: false, timeoutMs: ending === "timeout" ? 150 : 2000,
@@ -124,8 +127,15 @@ for (const ending of ["timeout", "interrupt", "stop", "session-change"]) {
 				interruptForeignForegroundWorkflows(fixture.state, fixture.state.currentSessionId);
 			}
 			const run = fixture.state.foregroundWorkflows.get(initial.details.runId);
+			assert.equal(run.result, undefined, "keep waiting for the original child's exit during the grace period");
+			assert.equal(typeof expireExitGrace, "function");
+			expireExitGrace();
 			for (let i = 0; i < 100 && !run.result; i++) await pause(10);
-			assert.ok(run.result, "no terminal child callback is necessary to settle the root VM on cancellation");
+			assert.ok(run.result, "the root VM must settle at the grace deadline even without a child callback");
+			assert.match(text(run.result), /Child exits unconfirmed/);
+			assert.ok(text(run.result).includes(child.runId));
+			assert.equal(run.result.details.workflowChildren.inventoryComplete, false);
+			if (ending === "stop" || ending === "interrupt") assert.equal(notices[0]?.options.triggerTurn, false);
 			assert.equal(run.result.isError, true);
 			assert.equal(child.signal.aborted, true);
 			assert.equal(runSyncCalls.length, 1);
@@ -133,19 +143,33 @@ for (const ending of ["timeout", "interrupt", "stop", "session-change"]) {
 			assert.equal(fixture.state.workflowControllers.has(initial.details.runId), false);
 			assert.equal(fixture.state.foregroundControls.has(child.runId), true, "root cancellation must not erase a child that has not confirmed exit");
 			// The authoritative child exit, not the parent handoff, remains the lifecycle/lease boundary.
-			await child.onDetachedExit(completedResult(fixture, { exitCode: 1, interrupted: true, error: "stopped", finalOutput: "STOPPED" }));
+			await child.onDetachedExit(completedResult(fixture, { exitCode: 1, interrupted: true, error: "stopped", finalOutput: "STOPPED", recoveryBrief: { source: "fallback", text: "LATE CHILD BRIEF" } }));
 			await pause(20);
 			assert.equal(runSyncCalls.length, 1, "a late child completion must never replay a cancelled continuation");
+			if (ending === "session-change") assert.equal(notices.length, 0, "a late brief never crosses sessions");
+			else {
+				const late = notices.filter(({ message }) => message.content.includes("LATE CHILD BRIEF"));
+				assert.equal(late.length, 1, "the parent receives the late brief once");
+				assert.equal(late[0].options.triggerTurn, false);
+				const status = await executor.executePublic("late-status", { action: "status", id: initial.details.runId }, new AbortController().signal, undefined, fixture.ctx);
+				assert.doesNotMatch(text(status), /Child exits unconfirmed|exits are still unconfirmed/);
+				assert.match(text(status), /LATE CHILD BRIEF/);
+				assert.equal(status.isError, true, "the original workflow is still terminated");
+				assert.equal(status.details.workflowChildren.inventoryComplete, true);
+				assert.equal(status.details.workflow.receipt.entries.first.latestRunId, child.runId);
+			}
 		} finally {
 			owner.abort();
 		}
 	});
 }
 
-test("stopping a retained workflow child uses its live interrupt control without cancelling the root VM", async () => {
-	const fixture = createFixture(graph, "stop-one-child");
+for (const kind of ["run", "all"]) test(`stopping a retained workflow child reports progress with runs.${kind} without cancelling the root VM`, async () => {
+	const fixture = createFixture(graph, `stop-one-child-${kind}`);
 	const events = eventsFor();
 	fixture.deps.pi.events = events;
+	const notices = [];
+	fixture.deps.pi.sendMessage = (message, options) => notices.push({ message, options });
 	const executor = graph.createSubagentExecutor(fixture.deps);
 	let child;
 	resetDoubles();
@@ -155,18 +179,24 @@ test("stopping a retained workflow child uses its live interrupt control without
 		return completedResult(fixture, { detached: true, detachedReason: "intercom coordination", exitCode: undefined, finalOutput: undefined });
 	});
 	const owner = new AbortController();
-	const initial = await executor.executePublic("stop-child-root", { workflowScript: 'return runs.run("first", { agent: "worker", task: "inspect", async: false, acceptance: false });', async: false, output: false, timeoutMs: 2000 }, owner.signal, undefined, fixture.ctx);
+	const workflowScript = kind === "run"
+		? 'return runs.run("first", { agent: "worker", task: "inspect", async: false, acceptance: false });'
+		: 'await runs.all([{key:"first", agent:"worker", task:"inspect", async:false, acceptance:false}]); return "aggregate finished";';
+	const initial = await executor.executePublic("stop-child-root", { workflowScript, async: false, output: false, timeoutMs: 2000 }, owner.signal, undefined, fixture.ctx);
 	try {
 		const stopped = await executor.executePublic("stop-one", { action: "stop", id: initial.details.runId, childId: "first" }, new AbortController().signal, undefined, fixture.ctx);
 		assert.notEqual(stopped.isError, true, text(stopped));
 		assert.equal(child.interruptSignal.aborted, true);
 		assert.equal(fixture.state.workflowControllers.get(initial.details.runId).signal.aborted, false);
-		await child.onDetachedExit(completedResult(fixture, { interrupted: true, exitCode: 1, finalOutput: "CHILD STOP CONFIRMED" }));
+		await child.onDetachedExit(completedResult(fixture, { interrupted: true, exitCode: 1, finalOutput: "CHILD STOP CONFIRMED", recoveryBrief: { source: "fallback", text: "STOPPED CHILD BRIEF" } }));
 		events.emit("pi-subagents:supervisor-request-settled", { requestId: "stop-ask", runId: child.runId, agent: "worker", childIndex: 0 });
 		const final = await waitForSubagents({ id: initial.details.runId, timeoutMs: 1000 }, undefined, { state: fixture.state, pollIntervalMs: 10 });
-		assert.equal(final.isError, true, "an interrupted child pauses/fails the workflow instead of pretending it succeeded");
-		assert.match(text(final), /Run paused after interrupt/);
+		assert.equal(final.isError === true, kind === "run", "preserve run rejection and all's per-child failure semantics");
+		assert.match(text(final), kind === "run" ? /Run paused after interrupt/ : /aggregate finished/);
 		assert.equal(final.details.results[0].interrupted, true);
+		const noticesWithBrief = notices.filter(({ message }) => message.content.includes("STOPPED CHILD BRIEF"));
+		assert.equal(noticesWithBrief.length, 1);
+		assert.equal(noticesWithBrief[0].options.triggerTurn, false, "a child stop must not start a parent model turn");
 		assert.equal(runSyncCalls.length, 1);
 	} finally { owner.abort(); }
 });

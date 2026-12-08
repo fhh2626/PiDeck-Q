@@ -774,6 +774,7 @@ function updateRememberedForegroundChild(state: SubagentState, input: { runId: s
 	const summary = !success && input.result.error
 		? `${input.result.error}${output ? `\n\nOutput:\n${output}` : ""}`
 		: output || input.result.error || "Detached child exited without final output.";
+	const brief = !success ? formatRecoveryBriefReceipt({ result: input.result, state, runId: input.runId }) : "";
 	// A detached callback may outlive its extension runtime. Stale sessions are
 	// intentionally dropped rather than routed through a replacement runtime.
 	if (input.notify === false || !input.sessionId || input.sessionId !== state.currentSessionId) return;
@@ -784,7 +785,7 @@ function updateRememberedForegroundChild(state: SubagentState, input: { runId: s
 		mode: input.mode,
 		agent: input.result.agent,
 		success,
-		summary,
+		summary: brief ? `${summary}\n\n${brief}` : summary,
 		exitCode: input.result.exitCode,
 		state: terminalStatus === "completed" ? "complete" : terminalStatus,
 		...(input.result.interrupted !== undefined ? { interrupted: input.result.interrupted } : {}),
@@ -792,6 +793,7 @@ function updateRememberedForegroundChild(state: SubagentState, input: { runId: s
 		...(input.result.processSignal !== undefined ? { processSignal: input.result.processSignal } : {}),
 		...(input.result.timedOut !== undefined ? { timedOut: input.result.timedOut } : {}),
 		...(input.result.turnBudgetExceeded !== undefined ? { turnBudgetExceeded: input.result.turnBudgetExceeded } : {}),
+		...(input.result.stopped || input.result.interrupted ? { triggerTurn: false } : {}),
 		timestamp: updatedAt,
 		cwd: input.cwd,
 		sessionFile: input.result.sessionFile,
@@ -1783,7 +1785,7 @@ async function resumeForegroundRun(options: {
 		// A resumed child can fail too. Its receipt must carry the same brief as a
 		// fresh launch; the terminal record is already remembered above, so the
 		// resumability probe sees the final state.
-		const recoveryBrief = isError
+		const recoveryBrief = isError || r.interrupted || r.stopped
 			? formatRecoveryBriefReceipt({ result: r, state: options.input.deps.state, runId })
 			: "";
 		const text = recoveryBrief ? `${baseText}\n\n${recoveryBrief}` : baseText;
@@ -3580,8 +3582,9 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 	}
 
 	if (r.interrupted) {
+		const recoveryBrief = formatRecoveryBriefReceipt({ result: r, state: deps.state, runId });
 		return {
-			content: [{ type: "text", text: `Run paused after interrupt (${params.agent}). Waiting for explicit next action.${worktreeSuffix}` }],
+			content: [{ type: "text", text: `Run paused after interrupt (${params.agent}). Waiting for explicit next action.${recoveryBrief ? `\n\n${recoveryBrief}` : ""}${worktreeSuffix}` }],
 			details,
 		};
 	}
@@ -3835,6 +3838,12 @@ function appendWorkflowRecoveryBriefs(text: string, children: WorkflowScriptChil
 		if (block) blocks.push(block);
 	}
 	return blocks.length > 0 ? `${text}\n\n${blocks.join("\n\n")}` : text;
+}
+
+/** Identify children whose cancellation has not yet been acknowledged. */
+function unconfirmedWorkflowChildKeys(partial: { trace: WorkflowScriptTraceEntry[]; children: WorkflowScriptChildResult[] }): string[] {
+	const settled = new Set(partial.children.map((child) => child.key));
+	return [...new Set(partial.trace.filter((entry) => entry.operation === "run" && entry.state === "started" && !settled.has(entry.key)).map((entry) => entry.key))];
 }
 
 function workflowDetailsResults(children: WorkflowScriptChildResult[]): SingleResult[] {
@@ -4621,8 +4630,16 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						results: workflowResults, workflow: liveWorkflow,
 						workflowChildren: workflowChildSummary({ parentToolCallId: _id, workflowRunId: foregroundWorkflowRunId, workflowState: "paused", inventoryComplete: false, trace: liveWorkflow.trace, progress: childProgress, sessionFiles: childSessionFiles, runIds: workflowChildRunIds }) } };
 				},
-				notify: (run) => deps.pi.sendMessage?.({ customType: "subagent-workflow-complete", content: `Foreground workflow ${run.runId} ${run.result?.isError ? "failed" : "completed"}. Inspect subagent({ action: "status", id: "${run.runId}" }) for the retained output.`, display: true }, { triggerTurn: true }),
+				notify: (run, aborted) => {
+					const headline = `Foreground workflow ${run.runId} ${run.result?.isError ? "failed" : "completed"}. Inspect subagent({ action: "status", id: "${run.runId}" }) for the retained output.`;
+					const result = run.result;
+					const childStopped = result?.details.results.some((child) => child.stopped || child.interrupted);
+					const report = result && (result.isError || childStopped)
+						? result.content.map((part) => part.type === "text" ? part.text : "").filter(Boolean).join("\n\n") : "";
+					deps.pi.sendMessage?.({ customType: "subagent-workflow-complete", content: report ? `${headline}\n\n${report}` : headline, display: true }, { triggerTurn: !aborted && !childStopped });
+				},
 				run: async (signal) => {
+					let reconcileLateExit: ((child: WorkflowScriptChildResult, partial: WorkflowScriptError["partial"]) => void) | undefined;
 					try {
 						const workflow = await runWorkflowScript({
 							script: foregroundScript,
@@ -4652,6 +4669,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 								if (outputClaims.childClaims) for (const [key, claimPath] of outputClaims.childClaims) childOutputClaimPaths.set(key, claimPath);
 								if (outputClaims.overrides) for (const [key, output] of outputClaims.overrides) childOutputOverrides.set(key, output);
 							},
+							onLateChildExit: (child, partial) => reconcileLateExit?.(child, partial),
 							onEmit: (emits) => {
 								liveWorkflow = { ...liveWorkflow, emits };
 								sendWorkflowProgress();
@@ -4770,32 +4788,69 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 							details: compactOptional<Details>({ mode: "workflow", runId: foregroundWorkflowRunId, results: workflowDetailsResults(workflow.children), ...(workflowPreflight ? { preflight: workflowPreflight } : {}), workflowChildren, totalChildUsage: sumResultsUsage(workflowResults), totalCost: sumResultsCost(workflowResults), usageBudget: usageBudgetState(workflowUsageBudget.budget, sumResultsCost(workflowResults)), workflow: { value: workflow.value, trace: finalPreflightTrace, emits: workflow.emits, console: workflow.console, ...(workflowResource ? { resource: workflowResource.provenance } : {}), ...(finalPreflightWarnings.length ? { preflightWarnings: finalPreflightWarnings } : {}), receipt }, chatProgress }),
 						}, workflowFanoutBudget));
 					} catch (error) {
-						const partial = error instanceof WorkflowScriptError ? error.partial : { trace: [], emits: [], console: [], children: [] };
-						const text = workflowFailureMessage(error, foregroundWorkflowRunId, partial.children);
-						const finalPreflightWarnings = workflowPreflightWarnings(workflowPreflight, partial.trace, { settled: true });
-						const finalPreflightTrace = annotateWorkflowPreflightTrace(partial.trace, workflowPreflight);
-						const traceLines = finalPreflightTrace.map((entry) => `- ${entry.operation} ${entry.key}: ${entry.state}${entry.runId ? ` (${entry.runId})` : ""}${entry.warning ? ` — ${entry.warning}` : ""}${entry.error ? ` — ${entry.error}` : ""}`);
-						const sections = [
-							...(workflowPreflight ? [formatWorkflowPreflight(workflowPreflight)] : []),
-							`Workflow failed: ${text}`,
-						];
-						if (partial.emits.length > 0) sections.push(`Emitted:\n${partial.emits.map(formatWorkflowValue).join("\n")}`);
-						if (partial.console.length > 0) sections.push(`Console:\n${partial.console.map((entry) => `[${entry.level}] ${entry.text}`).join("\n")}`);
-						if (traceLines.length > 0) sections.push(`Call trace:\n${traceLines.join("\n")}`);
-						if (finalPreflightWarnings.length > 0) sections.push(formatWorkflowPreflightWarnings(finalPreflightWarnings));
-						const outputMappings = workflowOutputPathMappingSummary(partial.children).trim();
-						if (outputMappings) sections.push(outputMappings);
-						const workflowText = appendWorkflowRecoveryBriefs(sections.join("\n\n"), partial.children);
-						const outputWarning = writeWorkflowAggregateOutput(workflowAggregateOutputPath, workflowText, producedChildOutputPaths);
-						const displayText = appendWorkflowOutputWarning(workflowText, outputWarning);
-						const workflowChildren = workflowChildSummary({ parentToolCallId: _id, workflowRunId: foregroundWorkflowRunId, workflowState: "failed", inventoryComplete: true, trace: partial.trace, children: partial.children, sessionFiles: childSessionFiles, runIds: workflowChildRunIds });
-						const terminalOutcome = workflowFailureTerminalOutcome(error, partial.children, usageBudgetState(workflowUsageBudget.budget, sumResultsCost(workflowResults)));
-						const receipt = terminalWorkflowReceipt(foregroundWorkflowRunId, "failed", partial.children, workflowChildren, terminalOutcome, [...workflowHostSteps.values()], workflowResource?.provenance);
-						return attachWorkflowMission(withRunFanoutBudget({
-							content: [{ type: "text", text: displayText }],
-							isError: true,
-							details: compactOptional<Details>({ mode: "workflow", runId: foregroundWorkflowRunId, results: workflowDetailsResults(partial.children), ...(workflowPreflight ? { preflight: workflowPreflight } : {}), workflowChildren, totalChildUsage: sumResultsUsage(workflowResults), totalCost: sumResultsCost(workflowResults), usageBudget: usageBudgetState(workflowUsageBudget.budget, sumResultsCost(workflowResults)), workflow: { trace: finalPreflightTrace, emits: partial.emits, console: partial.console, ...(workflowResource ? { resource: workflowResource.provenance } : {}), ...(finalPreflightWarnings.length ? { preflightWarnings: finalPreflightWarnings } : {}), receipt }, chatProgress }),
-						}, workflowFanoutBudget));
+						const initialPartial = error instanceof WorkflowScriptError ? error.partial : { trace: [], emits: [], console: [], children: [] };
+						const renderFailure = (partial: WorkflowScriptError["partial"]): AgentToolResult<Details> => {
+							const text = workflowFailureMessage(error, foregroundWorkflowRunId, partial.children);
+							const finalPreflightWarnings = workflowPreflightWarnings(workflowPreflight, partial.trace, { settled: true });
+							const finalPreflightTrace = annotateWorkflowPreflightTrace(partial.trace, workflowPreflight);
+							const traceLines = finalPreflightTrace.map((entry) => `- ${entry.operation} ${entry.key}: ${entry.state}${entry.runId ? ` (${entry.runId})` : ""}${entry.warning ? ` — ${entry.warning}` : ""}${entry.error ? ` — ${entry.error}` : ""}`);
+							const sections = [
+								...(workflowPreflight ? [formatWorkflowPreflight(workflowPreflight)] : []),
+								`Workflow failed: ${text}`,
+							];
+							if (partial.emits.length > 0) sections.push(`Emitted:\n${partial.emits.map(formatWorkflowValue).join("\n")}`);
+							if (partial.console.length > 0) sections.push(`Console:\n${partial.console.map((entry) => `[${entry.level}] ${entry.text}`).join("\n")}`);
+							if (traceLines.length > 0) sections.push(`Call trace:\n${traceLines.join("\n")}`);
+							const unconfirmed = unconfirmedWorkflowChildKeys(partial);
+							if (unconfirmed.length > 0) {
+								const rows = unconfirmed.map((key) => {
+									const runId = workflowChildRunIds.get(key);
+									const sessionFile = childSessionFiles.get(key);
+									return `- ${key}: no exit receipt yet${runId ? ` (run ${runId})` : ""}${sessionFile ? `; session: ${sessionFile}` : ""}`;
+								});
+								sections.push(`Child exits unconfirmed:\n${rows.join("\n")}\nInspect their state before retrying.`);
+							}
+							if (finalPreflightWarnings.length > 0) sections.push(formatWorkflowPreflightWarnings(finalPreflightWarnings));
+							const outputMappings = workflowOutputPathMappingSummary(partial.children).trim();
+							if (outputMappings) sections.push(outputMappings);
+							const workflowText = appendWorkflowRecoveryBriefs(sections.join("\n\n"), partial.children);
+							const outputWarning = writeWorkflowAggregateOutput(workflowAggregateOutputPath, workflowText, producedChildOutputPaths);
+							const displayText = appendWorkflowOutputWarning(workflowText, outputWarning);
+							const workflowChildren = workflowChildSummary({ parentToolCallId: _id, workflowRunId: foregroundWorkflowRunId, workflowState: "failed", inventoryComplete: unconfirmed.length === 0, trace: partial.trace, children: partial.children, sessionFiles: childSessionFiles, runIds: workflowChildRunIds });
+							const terminalOutcome = workflowFailureTerminalOutcome(error, partial.children, usageBudgetState(workflowUsageBudget.budget, sumResultsCost(workflowResults)));
+							const receipt = terminalWorkflowReceipt(foregroundWorkflowRunId, "failed", partial.children, workflowChildren, terminalOutcome, [...workflowHostSteps.values()], workflowResource?.provenance);
+							return withRunFanoutBudget({
+								content: [{ type: "text", text: displayText }],
+								isError: true,
+								details: compactOptional<Details>({ mode: "workflow", runId: foregroundWorkflowRunId, results: workflowDetailsResults(partial.children), ...(workflowPreflight ? { preflight: workflowPreflight } : {}), workflowChildren, totalChildUsage: sumResultsUsage(workflowResults), totalCost: sumResultsCost(workflowResults), usageBudget: usageBudgetState(workflowUsageBudget.budget, sumResultsCost(workflowResults)), workflow: { trace: finalPreflightTrace, emits: partial.emits, console: partial.console, ...(workflowResource ? { resource: workflowResource.provenance } : {}), ...(finalPreflightWarnings.length ? { preflightWarnings: finalPreflightWarnings } : {}), receipt }, chatProgress }),
+							}, workflowFanoutBudget);
+						};
+						const initial = renderFailure(initialPartial);
+						const retained = attachWorkflowMission(initial);
+						const outstanding = new Set(unconfirmedWorkflowChildKeys(initialPartial));
+						reconcileLateExit = (child, partial) => {
+							if (!outstanding.delete(child.key)) return;
+							const refreshed = renderFailure(partial);
+							// The parent tool's reply stays historical. Refresh the retained workflow for status/bg_wait.
+							const run = deps.state.foregroundWorkflows?.get(foregroundWorkflowRunId);
+							if (run?.result) {
+								const previous = run.result;
+								const initialText = initial.content[0]?.type === "text" ? initial.content[0].text : "";
+								const recordedText = retained.content[0]?.type === "text" ? retained.content[0].text : "";
+								const summary = refreshed.content[0];
+								const content = summary?.type === "text" && recordedText.startsWith(initialText)
+									? [{ ...summary, text: summary.text + recordedText.slice(initialText.length) }, ...retained.content.slice(1)]
+									: refreshed.content;
+								run.result = { ...previous, content, details: { ...previous.details, ...refreshed.details } };
+								run.updatedAt = Date.now();
+							}
+							if (deps.state.currentSessionId === foregroundSessionId) {
+								const headline = `Child '${child.key}'${child.runId ? ` (${child.runId})` : ""} of workflow ${foregroundWorkflowRunId} has returned a result.`;
+								const text = appendWorkflowRecoveryBriefs([headline, child.error || child.output].filter(Boolean).join("\n\n"), [child]);
+								deps.pi.sendMessage?.({ customType: "subagent-workflow-complete", content: text, display: true }, { triggerTurn: false });
+							}
+						};
+						return retained;
 					} finally {
 						workflowProgressClosed = true;
 						if (activityTimer) clearTimeout(activityTimer);

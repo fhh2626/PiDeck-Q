@@ -58,6 +58,14 @@ Qt ↔ Sidecar 使用本地 TCP 长度前缀 JSON；renderer ↔ Sidecar 使用�
 
 桌面 staging 由 Xmake 与 `scripts/stage-extension-dependencies.mjs` 完成，包含 Qt、renderer、扩展资源和 C++ 后端。`npm run pack` 和 `scripts/verify-pack-stage.mjs` 使用同一 `PIDECK_STAGE_DIR`，默认目录是 `release/win-unpacked`。安装包不包含 Node 业务后端或 Node 解释器。
 
+## 通过 GitHub Actions 发布 Windows ZIP
+
+工作流合入默认分支 `main` 后，进入 **Actions → Release Windows ZIP → Run workflow**。从 `main` 或已包含工作流的 `native2` 构建预览时，保持 `publish` 未勾选。ZIP 保存到该次运行的 Artifacts，不创建标签或 Release。
+
+预览先运行 `npm test`，再运行 `npm run pack`。版本来自所选提交的 `package.json`。如果该版本已有标签或 Release，就在同一版本系列的最大编号上递增，例如从 `0.5.1` 到 `0.5.1.1`。后缀用于发布标签、`PiDeck-Q-<版本>-win.zip` 和原生版本号，仓库的 manifest 和锁文件保持不变。验证包时，在装有 WebView2 Runtime 和 [Microsoft Visual C++ x64 运行库](https://aka.ms/vc14/vc_redist.x64.exe) 的机器上解压并运行 `PiDeck-Q.exe`。
+
+正式发布只能从 `main` 触发。试跑成功后再次运行工作流，勾选 `publish`，填写 `preview_run_id`、试跑 ZIP 的 `zip_sha256`（可在预览摘要中核对）和 `release_notes`，按需勾选 `prerelease`。发布会下载并校验同一份 ZIP，不重新构建。若 `main` 已推进或标签已占用，请构建并试跑新预览。上传失败后标签可能保留，GitHub CLI 可能清理草稿，请先确认远端状态。建议通过仓库规则禁止更新或删除已创建的发布标签。
+
 ## Pi 正则兼容性
 
 PiDeck 支持使用 Node.js 22.19.0 或更新版本运行的 Pi Agent。全量测试仍使用仓库要求的 Node.js 24.19.0。修改安全规则校验器或升级 `regexpp` 时，先用 Node 24 安装依赖，再单独用 Node 22.19.0 执行：

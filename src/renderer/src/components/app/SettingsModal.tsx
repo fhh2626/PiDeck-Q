@@ -11,7 +11,6 @@ import {
 	Trash2,
 	Brush,
 	Eye,
-	ChartColumnBig,
 	Activity,
 	X,
 } from "lucide-react";
@@ -54,10 +53,9 @@ const ProxyTab = lazy(() => import("./settings/ProxyTab").then((m) => ({ default
 const DevTab = lazy(() => import("./settings/DevTab").then((m) => ({ default: m.DevTab })));
 const StorageTab = lazy(() => import("./settings/SettingsStorageTab").then((m) => ({ default: m.StorageTab })));
 const ProcessMetricsTab = lazy(() => import("./settings/ProcessMetricsTab").then((m) => ({ default: m.ProcessMetricsTab })));
-const UsageStatsTab = lazy(() => import("./settings/UsageStatsTab").then((m) => ({ default: m.UsageStatsTab })));
 const VisionBridgeSettingsTab = lazy(() => import("./settings/VisionBridgeSettingsTab").then((m) => ({ default: m.VisionBridgeSettingsTab })));
 
-type SettingsTabId = "common" | "appearance" | "proxy" | "dev" | "storage" | "usage" | "process" | "vision";
+type SettingsTabId = "common" | "appearance" | "proxy" | "dev" | "storage" | "process" | "vision";
 
 // 注意：修改 SettingsTabId 枚举时需同步更新 SETTINGS_TAB_IDS 校验数组
 
@@ -66,7 +64,7 @@ const SETTINGS_LAST_TAB_KEY = "pideck-settings-last-tab";
 
 /** 全部合法 tab id，用于校验持久化值（避免版本更新后残留旧值导致无高亮）。 */
 const SETTINGS_TAB_IDS: readonly SettingsTabId[] = [
-	"common", "appearance", "proxy", "dev", "storage", "usage", "process", "vision",
+	"common", "appearance", "proxy", "dev", "storage", "process", "vision",
 ];
 
 /**
@@ -313,11 +311,6 @@ function SettingsModalContent(props: SettingsModalProps) {
 			icon: <Trash2 size={16} />,
 		},
 		{
-			id: "usage",
-			label: t("settings.tabs.usage"),
-			icon: <ChartColumnBig size={16} />,
-		},
-		{
 			id: "process",
 			label: t("settings.tabs.process"),
 			icon: <Activity size={16} />,
@@ -465,14 +458,6 @@ function SettingsModalContent(props: SettingsModalProps) {
 								settings={draftSettings}
 								onChange={updateDraft}
 							/>
-							</Suspense>
-						</TabsContent>
-					)}
-					{/* ── 用量统计 tab ── */}
-					{activeTab === "usage" && (
-						<TabsContent value="usage" className="settings-panel min-w-0">
-							<Suspense fallback={<SettingsTabLoading />}>
-							<UsageStatsTab />
 							</Suspense>
 						</TabsContent>
 					)}

@@ -2319,8 +2319,8 @@ async function runSyncCompletionInner(
 	// inside `applyRecoveryBrief` AFTER the trigger guard, so a successful child
 	// never pays for the O(messages) flatten.
 	try {
-		// Interrupt remains meaningful after the child's prompt has settled: it
-		// also cancels the diagnostic inference and suppresses a late brief.
+		// Interrupt also cancels diagnostic inference after the task has settled.
+		// A stopped child can still report already captured evidence.
 		const recoverySignal = options.signal && options.interruptSignal
 			? AbortSignal.any([options.signal, options.interruptSignal])
 			: options.signal ?? options.interruptSignal;
@@ -2333,9 +2333,9 @@ async function runSyncCompletionInner(
 			...(options.recoveryBrief ? { generator: options.recoveryBrief } : {}),
 			// A configured usage budget means extra spend is not authorized.
 			...(options.usageBudget ? { usageBudgetConfigured: true } : {}),
-			// The authoritative completion of a detached run must not spend on a
-			// second summary; the parent already received the detach receipt.
-			...(detachedReason ? { detached: true } : {}),
+			// Routine detached completion stays quiet. An interrupted run must still
+			// report its checkpoint, even if the parent previously saw a detach receipt.
+			...(detachedReason && !result.interrupted && !result.stopped && !result.timedOut && !recoverySignal?.aborted ? { detached: true } : {}),
 			...(recoverySignal ? { signal: recoverySignal } : {}),
 		}));
 		// Fold the inference's measured spend exactly once. `turns` is untouched:
