@@ -6,7 +6,7 @@ import { AppErrorBoundary } from "./components/app/AppErrorBoundary";
 import { TooltipProvider } from "./components/ui-shadcn/tooltip";
 import { Toaster } from "./components/ui-shadcn/sonner";
 import { t } from "./i18n";
-import { dismissNotice, showNotice } from "./utils/notice";
+import { dismissNotice, setNoticeReporter, showNotice } from "./utils/notice";
 import { desktopApi, initializeDesktopRuntime } from "./desktopApi";
 import { showBootFailure } from "./bootFailure";
 import { startInputLatencyMonitor } from "./inputLatencyMonitor";
@@ -29,6 +29,10 @@ function redactRendererUrl(): string {
 function writeStartupLog(level: AppLogLevel, message: string, detail?: unknown) {
   void desktopApi.app.rendererLog(level, "renderer", message, detail).catch(() => undefined);
 }
+
+setNoticeReporter((level, detail) => {
+  void desktopApi.app.rendererLog(level, "notice", "Renderer notice displayed", detail).catch(() => undefined);
+});
 
 /** 将异常压缩成用户可读的短文案，避免 toast 被超长 stack 淹没。 */
 function formatRuntimeError(error: unknown): string {
@@ -59,6 +63,13 @@ console.error = (...args: unknown[]) => {
   });
 };
 
+/** Chromium stack frames discriminate call sites without logging them in notice records. */
+function runtimeErrorOrigin(error: unknown): string | undefined {
+  return error instanceof Error
+    ? error.stack?.split("\n").slice(1).filter((line) => /^\s+at /.test(line)).join("\n") || undefined
+    : undefined;
+}
+
 // 全局运行时异常：写日志 + toast，避免静默失败或整页无反馈。
 window.addEventListener("error", (event) => {
   // 资源加载失败（script/img）也会进 error 事件，但 event.error 通常为空；
@@ -80,7 +91,11 @@ window.addEventListener("error", (event) => {
     // ResizeObserver loop 警告是 Chromium 的良性通知（同一帧内 RO 回调又触发 resize），
     // Streamdown 动画 + resizable panels 组合下常见；只记日志，不弹错误 toast 干扰用户。
     if (message && !isBenignResizeObserverLoop) {
-      showNotice(`${t("app.runtimeErrorToast")}: ${message}`, 6000, "error");
+      showNotice(`${t("app.runtimeErrorToast")}: ${message}`, 6000, "error", undefined, undefined, {
+        source: "renderer.uncaught-error",
+        coalesceKey: runtimeErrorOrigin(event.error) ?? (event.filename && event.lineno
+          ? `${event.filename}:${event.lineno}:${event.colno}` : undefined),
+      });
     }
   }
 });
@@ -92,7 +107,9 @@ window.addEventListener("unhandledrejection", (event) => {
   });
   const message = formatRuntimeError(reason);
   if (message) {
-    showNotice(`${t("app.unhandledRejectionToast")}: ${message}`, 6000, "error");
+    showNotice(`${t("app.unhandledRejectionToast")}: ${message}`, 6000, "error", undefined, undefined, {
+      source: "renderer.unhandled-rejection", coalesceKey: runtimeErrorOrigin(reason),
+    });
   }
 });
 
@@ -106,7 +123,9 @@ window.addEventListener(NATIVE_EVENT_CHANNEL_HEALTH_EVENT, (event) => {
     // 不自动消失：状态只在翻转时上报一次，提示一旦过期，持续断连就又变回静默。
     // 恢复时由下方显式关闭；用户也可以手动关掉。
     dismissNotice(eventChannelNoticeId);
-    eventChannelNoticeId = showNotice(t("app.eventChannelLost"), Number.POSITIVE_INFINITY, "warning");
+    eventChannelNoticeId = showNotice(t("app.eventChannelLost"), Number.POSITIVE_INFINITY, "warning", undefined, undefined, {
+      source: "native.event-channel-lost",
+    });
     return;
   }
   dismissNotice(eventChannelNoticeId);

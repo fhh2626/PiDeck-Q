@@ -28,6 +28,37 @@ export type NoticeActions = {
 	cancel?: NoticeAction;
 };
 
+export type NoticeOptions = {
+	/** Static diagnostic identifier, never supply message text, paths, or session data. */
+	source: string;
+	/** In-memory origin for transient errors; never included in diagnostics. */
+	coalesceKey?: string;
+};
+
+type NoticeReporter = (level: "warn" | "error", detail: { source: string; location?: string }) => void;
+let noticeReporter: NoticeReporter | undefined;
+const recentNotices = new Map<string, { id: NoticeId; expiresAt: number }>();
+const NOTICE_BURST_MS = 1_000;
+const MAX_RECENT_NOTICES = 64;
+
+/** Install desktop logging without making the toast renderer depend on the desktop API. */
+export function setNoticeReporter(reporter: NoticeReporter) {
+	noticeReporter = reporter;
+}
+
+function reportNotice(kind: "warning" | "error", source?: string) {
+	if (!noticeReporter) return;
+	try {
+		// Record only a static source and (if needed) a JS basename and position. Extension
+		// text, toast titles and full stacks may contain credentials or conversation data.
+		const caller = source ? undefined : new Error().stack?.split("\n")[3];
+		const location = caller?.match(/[/\\]([\w.-]+\.[cm]?[jt]sx?:\d+:\d+)\)?$/)?.[1];
+		noticeReporter(kind === "warning" ? "warn" : "error", { source: source ?? "renderer", location });
+	} catch {
+		// Logging may be unavailable while bootstrapping or recovering the desktop connection.
+	}
+}
+
 let fallbackHost: HTMLDivElement | null = null;
 let nextFallbackNoticeId = 0;
 export type NoticeId = string | number;
@@ -165,10 +196,32 @@ function toasterMounted() {
 	return toasterReady;
 }
 
-export function showNotice(message: string, duration?: number, kind?: NoticeData["kind"], title?: string, actions?: NoticeActions): NoticeId | undefined {
+export function showNotice(message: string, duration?: number, kind?: NoticeData["kind"], title?: string, actions?: NoticeActions, options?: NoticeOptions): NoticeId | undefined {
 	const resolvedDuration = duration ?? (kind === "error" || kind === "warning" ? 3000 : 1500);
 	const text = String(message ?? "").trim();
 	if (!text) return;
+	let key: string | undefined;
+	const now = Date.now();
+	for (const [entry, recent] of recentNotices) {
+		if (recent.expiresAt <= now) recentNotices.delete(entry);
+	}
+	if (options?.coalesceKey && kind === "error" && Number.isFinite(resolvedDuration) && !actions) {
+		key = JSON.stringify([options.source, options.coalesceKey, title, text]);
+		const recent = recentNotices.get(key);
+		if (recent) return recent.id;
+	}
+	const id = renderNotice(text, resolvedDuration, kind, title, actions);
+	if (id === undefined) return;
+	if (key !== undefined) {
+		const oldest = recentNotices.keys().next().value;
+		if (oldest !== undefined && recentNotices.size >= MAX_RECENT_NOTICES) recentNotices.delete(oldest);
+		recentNotices.set(key, { id, expiresAt: now + Math.min(NOTICE_BURST_MS, resolvedDuration) });
+	}
+	if (kind === "warning" || kind === "error") reportNotice(kind, options?.source);
+	return id;
+}
+
+function renderNotice(text: string, resolvedDuration: number, kind?: NoticeData["kind"], title?: string, actions?: NoticeActions): NoticeId | undefined {
 	if (!toasterMounted()) {
 		return showFallbackNotice(text, resolvedDuration, kind, title, actions);
 	}

@@ -29,9 +29,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPointer>
-#include <QThread>
 #include <QTimer>
 
+#include <new>
 #include <utility>
 
 namespace {
@@ -169,17 +169,30 @@ void BackendStartupTasks::detectExternalEditors()
         }
     }
     m_editorDetectionStarted = true;
-    auto detected = std::make_shared<QJsonArray>();
-    // A dedicated thread, NOT the serial domain executor: a candidate that is not on PATH
-    // falls back to a recursive `reg query /s` per candidate, which takes seconds. On the
-    // executor that queues every renderer RPC behind a one-time convenience scan (the
-    // oracle's async execFile never blocks its loop either). Detection only writes to a
-    // heap value, so no shared state is touched off-thread.
-    auto *thread = QThread::create([detected] { *detected = editordetect::detectEditors(); });
-    thread->setObjectName(QStringLiteral("pideck-editor-detect"));
-    connect(thread, &QThread::finished, this, [this, detected] { applyDetectedEditors(*detected); });
-    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
-    thread->start();
+    // Windows registry discovery can take seconds. Keep it off both user-facing queues,
+    // but inside the managed worker's exception boundary and shutdown deadline.
+    bool accepted = false;
+    try {
+        // The first QPointer may allocate its QObject weak-reference block before submission.
+        QPointer<BackendStartupTasks> self(this);
+        accepted = background::runStartupProbe(
+            []() -> QJsonValue { return editordetect::detectEditors(); },
+            [self](background::Outcome outcome) {
+                if (!self || self->m_stopped) return;
+                if (!outcome.ok) {
+                    self->logWarn(QStringLiteral("editor"),
+                                  QStringLiteral("External editor detection failed; continuing without auto-detection"));
+                    return;
+                }
+                self->applyDetectedEditors(outcome.value.toArray());
+            });
+    } catch (const std::bad_alloc &) {
+        // Optional discovery did not start. Other startup tasks can still proceed.
+    }
+    if (!accepted) {
+        logWarn(QStringLiteral("editor"),
+                QStringLiteral("External editor detection could not start; continuing without auto-detection"));
+    }
 }
 
 void BackendStartupTasks::applyDetectedEditors(const QJsonArray &detected)

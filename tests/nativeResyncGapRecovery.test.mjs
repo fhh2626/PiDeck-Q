@@ -93,7 +93,7 @@ test("dispose 会取消待执行的 CLOSED 重连", async () => {
 test("断连提示不会自动消失：持续断连期间一直可见，恢复时显式关闭", async () => {
 	const { readFileSync } = await import("node:fs");
 	const main = readFileSync("src/renderer/src/main.tsx", "utf8");
-	assert.match(main, /showNotice\(t\("app\.eventChannelLost"\), Number\.POSITIVE_INFINITY, "warning"\)/);
+	assert.match(main, /showNotice\(t\("app\.eventChannelLost"\),\s*Number\.POSITIVE_INFINITY,\s*"warning",\s*undefined,\s*undefined,\s*\{\s*source: "native\.event-channel-lost",\s*\}\)/);
 	assert.match(main, /if \(!detail\.healthy\) \{[\s\S]*?return;\s*\}\s*dismissNotice\(eventChannelNoticeId\);/);
 	// 日志改由 initializeNativeDesktop 经 RPC 写入（见 initializeNativeDesktopBoot.test.mjs），入口不重复记录。
 	assert.doesNotMatch(main, /Native event channel (unhealthy|recovered)/);

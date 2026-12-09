@@ -39,10 +39,20 @@ test("native interactive read bypasses a gated domain task while mutations retai
 	assert.equal(result.drained, true);
 });
 
-test("native shutdown stops both worker queues before joining either one", { skip }, () => {
+test("a failed editor startup probe reports allocation failure without blocking normal work", { skip }, () => {
+	const result = run("probe-failure");
+	assert.equal(result.readWhileProbeBlocked, true);
+	assert.equal(result.domainWhileProbeBlocked, true);
+	assert.equal(result.probeReportedFailure, true);
+	assert.equal(result.probeSettledOnOwner, true);
+	assert.equal(result.drained, true);
+});
+
+test("native shutdown stops all worker queues before joining any of them", { skip }, () => {
 	const result = run("drain");
 	assert.equal(result.domainStarted, true);
 	assert.equal(result.readStarted, true);
+	assert.equal(result.probeStarted, true);
 	assert.equal(result.drained, true);
 	assert.equal(result.abandoned, false);
 	assert.equal(result.secondDrain, true);
@@ -50,11 +60,29 @@ test("native shutdown stops both worker queues before joining either one", { ski
 	assert.equal(result.completions, 0);
 });
 
+test("allocation failure before an optional probe reaches its worker does not escape", { skip }, () => {
+	assert.deepEqual(run("probe-submission-failure"), { escaped: false, accepted: false, drained: true });
+});
+
+test("a running startup probe alone spends the drain deadline and suppresses completion", { skip }, (t) => {
+	const result = run("probe-only-timeout");
+	t.diagnostic(JSON.stringify(result));
+	assert.equal(result.probeStarted, true);
+	assert.equal(result.drained, false);
+	assert.equal(result.abandoned, true);
+	assert.equal(result.secondDrain, false);
+	assert.equal(result.queuedBodies, 0);
+	assert.equal(result.completions, 0);
+	assert.ok(result.elapsedMs < 350, "the first drain exceeded its budget");
+	assert.ok(result.secondElapsedMs < 100, "the second drain waited again");
+});
+
 test("native worker shutdown shares one deadline and never waits a second drain budget", { skip }, (t) => {
 	const result = run("timeout");
 	t.diagnostic(JSON.stringify(result));
 	assert.equal(result.domainStarted, true);
 	assert.equal(result.readStarted, true);
+	assert.equal(result.probeStarted, true);
 	assert.equal(result.drained, false);
 	assert.equal(result.abandoned, true);
 	assert.equal(result.secondDrain, false);

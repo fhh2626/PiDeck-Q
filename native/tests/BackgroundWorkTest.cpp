@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <new>
 #include <thread>
 
 namespace {
@@ -23,6 +24,8 @@ struct State {
     QSemaphore readStarted;
     QSemaphore domainRelease;
     QSemaphore readRelease;
+    QSemaphore probeStarted;
+    QSemaphore probeRelease;
     QSemaphore mutationsFinished;
     QJsonArray mutationOrder;
     std::atomic<bool> released{false};
@@ -74,7 +77,42 @@ QJsonObject isolation(QCoreApplication &app)
         {QStringLiteral("drained"), drained}};
 }
 
-/** Stop both queues before waiting for either worker, using one shared drain budget. */
+/** Hold editor discovery while both live queues finish, then inject the dump's exception type. */
+QJsonObject probeFailure(QCoreApplication &app)
+{
+    const auto state = std::make_shared<State>();
+    QJsonObject result;
+    background::runStartupProbe([state]() -> QJsonValue {
+        state->probeStarted.release();
+        state->probeRelease.acquire();
+        throw std::bad_alloc();
+    }, [&result, &app](background::Outcome outcome) {
+        result.insert(QStringLiteral("probeReportedFailure"), !outcome.ok && !outcome.error.isEmpty());
+        result.insert(QStringLiteral("probeSettledOnOwner"), QThread::currentThread() == app.thread());
+        app.quit();
+    });
+    const bool started = state->probeStarted.tryAcquire(1, 5'000);
+    const auto complete = [state, &result, started](const QString &key, background::Outcome outcome) {
+        result.insert(key, started && outcome.ok && !state->released.load());
+        if (result.contains(QStringLiteral("readWhileProbeBlocked"))
+            && result.contains(QStringLiteral("domainWhileProbeBlocked"))) {
+            if (!state->released.exchange(true)) state->probeRelease.release();
+        }
+    };
+    background::runInteractiveRead([] { return QJsonValue(true); }, [complete](background::Outcome outcome) {
+        complete(QStringLiteral("readWhileProbeBlocked"), outcome);
+    });
+    background::runBlocking([] { return QJsonValue(true); }, [complete](background::Outcome outcome) {
+        complete(QStringLiteral("domainWhileProbeBlocked"), outcome);
+    });
+    QTimer::singleShot(5'000, &app, &QCoreApplication::quit);
+    app.exec();
+    if (!state->released.exchange(true)) state->probeRelease.release();
+    result.insert(QStringLiteral("drained"), background::drainAndStop(5'000));
+    return result;
+}
+
+/** Stop all queues before waiting for any worker, using one shared drain budget. */
 QJsonObject shutdown(bool timeout)
 {
     const auto state = std::make_shared<State>();
@@ -89,16 +127,24 @@ QJsonObject shutdown(bool timeout)
         state->readRelease.acquire();
         return 2;
     }, completed);
+    background::runStartupProbe([state]() -> QJsonValue {
+        state->probeStarted.release();
+        state->probeRelease.acquire();
+        return 3;
+    }, completed);
     const bool domainStarted = state->domainStarted.tryAcquire(1, 5'000);
     const bool readStarted = state->readStarted.tryAcquire(1, 5'000);
+    const bool probeStarted = state->probeStarted.tryAcquire(1, 5'000);
     const auto queued = [state]() -> QJsonValue { state->queuedBodies.fetch_add(1); return 0; };
     background::runBlocking(queued, completed);
     background::runInteractiveRead(queued, completed);
+    background::runStartupProbe(queued, completed);
     std::thread release([state, timeout] {
         // The read finishes before the domain task. A drain that stops the read
         // queue only after joining the domain worker would execute its queued body.
         std::this_thread::sleep_for(std::chrono::milliseconds(timeout ? 1'000 : 25));
         state->readRelease.release();
+        state->probeRelease.release();
         if (!timeout) std::this_thread::sleep_for(std::chrono::milliseconds(225));
         state->domainRelease.release();
     });
@@ -112,9 +158,56 @@ QJsonObject shutdown(bool timeout)
     release.join();
     QCoreApplication::processEvents();
     return {{QStringLiteral("domainStarted"), domainStarted}, {QStringLiteral("readStarted"), readStarted},
-        {QStringLiteral("drained"), drained}, {QStringLiteral("abandoned"), background::abandoned()},
+        {QStringLiteral("probeStarted"), probeStarted}, {QStringLiteral("drained"), drained}, {QStringLiteral("abandoned"), background::abandoned()},
         {QStringLiteral("elapsedMs"), elapsed}, {QStringLiteral("secondDrain"), secondDrain},
         {QStringLiteral("secondElapsedMs"), secondElapsed},
+        {QStringLiteral("queuedBodies"), state->queuedBodies.load()}, {QStringLiteral("completions"), state->completions.load()}};
+}
+
+struct FailingProbeSubmission {
+    FailingProbeSubmission() = default;
+    FailingProbeSubmission(const FailingProbeSubmission &) { throw std::bad_alloc(); }
+    QJsonValue operator()() const { return true; }
+};
+
+/** Conversion to the queued callable may itself allocate, before the worker can catch it. */
+QJsonObject probeSubmissionFailure()
+{
+    const FailingProbeSubmission task;
+    bool escaped = false;
+    bool accepted = true;
+    try {
+        accepted = background::runStartupProbe(task, [](background::Outcome) {});
+    } catch (const std::bad_alloc &) {
+        escaped = true;
+    }
+    return {{QStringLiteral("escaped"), escaped}, {QStringLiteral("accepted"), accepted},
+        {QStringLiteral("drained"), background::drainAndStop(1'000)}};
+}
+
+/** With the other lanes idle, only the startup probe can exhaust the deadline. */
+QJsonObject probeOnlyTimeout()
+{
+    const auto state = std::make_shared<State>();
+    const auto completed = [state](background::Outcome) { state->completions.fetch_add(1); };
+    background::runStartupProbe([state]() -> QJsonValue {
+        state->probeStarted.release();
+        state->probeRelease.acquire();
+        return true;
+    }, completed);
+    const bool started = state->probeStarted.tryAcquire(1, 5'000);
+    background::runStartupProbe([state]() -> QJsonValue { state->queuedBodies.fetch_add(1); return true; }, completed);
+    QElapsedTimer timer;
+    timer.start();
+    const bool drained = background::drainAndStop(100);
+    const qint64 elapsed = timer.restart();
+    const bool secondDrain = background::drainAndStop(300);
+    const qint64 secondElapsed = timer.elapsed();
+    state->probeRelease.release();
+    QCoreApplication::processEvents();
+    return {{QStringLiteral("probeStarted"), started}, {QStringLiteral("drained"), drained},
+        {QStringLiteral("abandoned"), background::abandoned()}, {QStringLiteral("secondDrain"), secondDrain},
+        {QStringLiteral("elapsedMs"), elapsed}, {QStringLiteral("secondElapsedMs"), secondElapsed},
         {QStringLiteral("queuedBodies"), state->queuedBodies.load()}, {QStringLiteral("completions"), state->completions.load()}};
 }
 
@@ -124,7 +217,12 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     const QString mode = app.arguments().value(1, QStringLiteral("isolation"));
-    const QJsonObject result = mode == QLatin1String("isolation") ? isolation(app) : shutdown(mode == QLatin1String("timeout"));
+    QJsonObject result;
+    if (mode == QLatin1String("isolation")) result = isolation(app);
+    else if (mode == QLatin1String("probe-failure")) result = probeFailure(app);
+    else if (mode == QLatin1String("probe-submission-failure")) result = probeSubmissionFailure();
+    else if (mode == QLatin1String("probe-only-timeout")) result = probeOnlyTimeout();
+    else result = shutdown(mode == QLatin1String("timeout"));
     const QByteArray output = QJsonDocument(result).toJson(QJsonDocument::Compact);
     std::fwrite(output.constData(), 1, size_t(output.size()), stdout);
     std::fputc('\n', stdout);
