@@ -27,7 +27,8 @@ export const DEFAULT_PROMPTS = {
 - For longer tasks, provide occasional brief progress updates without narrating every tool call.
 - Adapt detail and formatting to the task.
 - When mathematical formulas are needed, use LaTeX and enclose each formula in \`$$ ... $$\`.
-- For substantive work, briefly summarize what changed, how it was verified, and any remaining issues or limitations.`,
+- For substantive work, briefly summarize what changed, how it was verified, and any remaining issues or limitations.
+- Show logs, intermediate file contents, and task reports in chat by default. If the output is too long, ask the user whether to show it in chat or save it in the current working directory. Never write them elsewhere.`,
 	environment: `## Environment
 Local host operating system: {{hostOs}}
 Local date: {{today}}`,

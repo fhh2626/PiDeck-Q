@@ -330,8 +330,6 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Ask the user a question (or a batch of questions) and wait for responses",
 		promptGuidelines: [
 				"IMPORTANT RULE: Whenever you need ANY input from the user (a choice, confirmation, text, or multi-line content), you MUST use the ask_question tool. Do NOT write questions in plain text — that forces the user to type free-form replies and breaks the desktop UI interaction flow.",
-				// Long-output policy: keep logs/reports in chat; when too long, let the user choose print vs. save (current directory only).
-				"Output logs, intermediate files, and task reports in chat by default. When the content is too long to display, ask the user via `ask_question` whether to print it or save it in the current directory; never write to other system directories.",
 				"Use type:select with options when the user should pick from predefined choices. Options may be strings or {label, value?, description?} objects; use description to explain long options.",
 				"Use type:confirm when you need a yes/no decision before proceeding (e.g. destructive operations, irreversible changes).",
 				"Use type:input for short free-text responses, and type:editor for multi-line content like code or long explanations.",

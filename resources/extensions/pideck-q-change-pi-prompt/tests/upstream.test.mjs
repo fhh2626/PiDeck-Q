@@ -136,6 +136,17 @@ test('real latest Pi builder: default layout is transformed', async () => {
 	}
 });
 
+test('real latest Pi builder: standalone communication includes the long-output policy', async () => {
+	const { buildSystemPrompt } = await import(pathToFileURL(requireBuilder()).href);
+	const options = { cwd: '/project', selectedTools: ['read'], toolSnippets: { read: 'Read file contents' } };
+	const systemPrompt = buildSystemPrompt(options);
+	const result = transformSystemPrompt(makeInput({ systemPrompt, options, tools: defaultTools(), activeTools: ['read'] }));
+	const policy = '- Show logs, intermediate file contents, and task reports in chat by default. If the output is too long, ask the user whether to show it in chat or save it in the current working directory. Never write them elsewhere.';
+	const communication = result.systemPrompt.split('\n## Communication\n')[1]?.split('\n\n')[0];
+	assert.ok(communication?.split('\n').includes(policy), 'expected the exact tool-independent policy in Communication');
+	assert.equal(result.systemPrompt.split(policy).length - 1, 1);
+});
+
 test('real latest Pi builder: customPrompt path stays unmodified end-to-end', async () => {
 	const { buildSystemPrompt } = await import(pathToFileURL(requireBuilder()).href);
 	const customPrompt = 'You are a compact subagent for this repo.\n- stay focused';

@@ -7,6 +7,14 @@ import { isRecord } from './contributions.ts';
 export interface Settings { config: Config; prompts: Prompts }
 const MAX_BYTES = 64 * 1024;
 
+// Exact init export before the long-output policy moved into this extension.
+const LEGACY_COMMUNICATION = `## Communication
+- Be concise, direct, friendly, and factual; avoid unnecessary narration, repetition, and filler.
+- For longer tasks, provide occasional brief progress updates without narrating every tool call.
+- Adapt detail and formatting to the task.
+- When mathematical formulas are needed, use LaTeX and enclose each formula in \`$$ ... $$\`.
+- For substantive work, briefly summarize what changed, how it was verified, and any remaining issues or limitations.`;
+
 function hasCode(error: unknown, code: string): boolean {
 	return isRecord(error) && error.code === code;
 }
@@ -90,12 +98,15 @@ export async function loadSettings(agentDir: string): Promise<Settings> {
 		if (!isPromptKey(key)) continue;
 		const text = await readOptional(join(promptDir, `${key}.md`));
 		if (text === undefined) continue;
-		if (!text.trim()) throw new Error(`Empty template: ${key}.md; disable a target in config instead`);
+		const trimmed = text.trim();
+		if (!trimmed) throw new Error(`Empty template: ${key}.md; disable a target in config instead`);
 		if (text.includes('<!-- change-pi-prompt:') || text.includes('<!-- /change-pi-prompt:')) throw new Error(`Reserved marker in ${key}.md`);
 		for (const match of text.matchAll(/\{\{([^{}]*)\}\}/g)) {
 			if (key !== 'environment' || !['hostOs', 'today'].includes(match[1])) throw new Error(`Unsupported placeholder in ${key}.md`);
 		}
-		prompts[key] = text.trim();
+		// An unedited old export should inherit the new default without rewriting the user's file.
+		if (key === 'communication' && trimmed.replace(/\r\n/g, '\n') === LEGACY_COMMUNICATION) continue;
+		prompts[key] = trimmed;
 	}
 	return { config, prompts };
 }

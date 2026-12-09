@@ -479,7 +479,7 @@ export default async function securityGateExtension(pi: ExtensionAPI) {
 	const instanceSnapshotPath = process.env.PIDECK_SECURITY_CONFIG ?? "";
 	const instanceSessionId = process.env.PIDECK_SESSION_ID ?? "";
 
-	pi.on("before_agent_start", (_event, ctx) => {
+	pi.on("before_agent_start", (event, ctx) => {
 		if (!instanceSnapshotPath) return undefined;
 		const result = loadSnapshot(instanceSnapshotPath);
 		if (result.kind !== "ready" || !result.snapshot.enabled) return undefined;
@@ -489,6 +489,13 @@ export default async function securityGateExtension(pi: ExtensionAPI) {
 		if (!level) return undefined;
 		const hint = buildSecurityHint(level);
 		if (!hint) return undefined;
+		// Add only our section so later hooks can still work with the host's structured prompt.
+		const options = event.systemPromptOptions;
+		if (options?.sections && options.forceSystemPrompt === undefined) {
+			options.sections.pideck_security = hint;
+			return undefined;
+		}
+		// Preserve the append behavior for opaque prompts and hosts without mutable sections.
 		return { systemPrompt: (ctx.getSystemPrompt?.() ?? "") + "\n\n" + hint };
 	});
 
