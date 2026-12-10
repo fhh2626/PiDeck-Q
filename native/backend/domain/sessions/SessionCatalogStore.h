@@ -101,10 +101,13 @@ public:
     bool removeTransient(const QString &id);
     bool isTransient(const QString &id) const;
 
+    /** Prepare or publish a destination; prefer the reserved UUID only when its origin is absent. */
     CatalogEntry ensureRuntimeTarget(const QString &projectId, const QString &title, const QString &source,
                                      const QString &environment, const QString &filePath,
                                      const QString &wslDistro, const QString &wslUser,
-                                     const QString &importedSourceId, const QString &piSessionId);
+                                     const QString &importedSourceId, const QString &piSessionId,
+                                     const std::function<bool(const CatalogEntry &)> &canReuse = {},
+                                     bool publish = true, const QString &reservedId = {});
     QJsonObject createDraft(const QString &projectId, const QString &title, const QString &environment,
                             const QString &source, bool hasModel, const QString &modelProvider,
                             const QString &modelId, bool hasThinkingLevel, const QString &thinkingLevel);

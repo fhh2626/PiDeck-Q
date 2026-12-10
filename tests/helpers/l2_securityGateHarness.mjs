@@ -18,6 +18,7 @@ export async function loadGate(env) {
 	const handlers = new Map();
 	await gate.default({ on: (event, handler) => handlers.set(event, handler) });
 	return {
+		beforeAgentStart: (event, ctx) => handlers.get("before_agent_start")(event, ctx),
 		toolCall: async (event, ctx) => {
 			const handler = handlers.get("tool_call");
 			if (!handler) throw new Error("tool_call handler not registered");

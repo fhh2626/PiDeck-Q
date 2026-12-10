@@ -57,6 +57,7 @@ type SecurityPolicySnapshot = {
 	defaultLevelId: string;
 	levels: SecurityLevelConfig[];
 	sessionLevels: Record<string, string>;
+	runtimeSessions?: Record<string, { piSessionId: string; sessionId: string }>;
 };
 
 // ── 常量 ──
@@ -179,12 +180,22 @@ export function validateSnapshotShape(data: unknown): SecurityPolicySnapshot | n
 		}
 	}
 
+	const runtimeSessions = obj.runtimeSessions;
+	if (runtimeSessions !== undefined) {
+		if (!runtimeSessions || typeof runtimeSessions !== "object" || Array.isArray(runtimeSessions)) return null;
+		for (const binding of Object.values(runtimeSessions)) {
+			if (!binding || typeof binding !== "object" || Array.isArray(binding)
+				|| typeof binding.piSessionId !== "string" || !binding.piSessionId.trim()
+				|| typeof binding.sessionId !== "string" || !binding.sessionId.trim()) return null;
+		}
+	}
 	return {
 		schemaVersion: SCHEMA_VERSION,
 		enabled: obj.enabled,
 		defaultLevelId: obj.defaultLevelId,
 		levels,
 		sessionLevels: obj.sessionLevels as Record<string, string>,
+		...(runtimeSessions === undefined ? {} : { runtimeSessions: runtimeSessions as SecurityPolicySnapshot["runtimeSessions"] }),
 	};
 }
 
@@ -478,16 +489,36 @@ export default async function securityGateExtension(pi: ExtensionAPI) {
 	// 每次 extension 注册时捕获独立的 env 变量，不继承前一个实例的值
 	const instanceSnapshotPath = process.env.PIDECK_SECURITY_CONFIG ?? "";
 	const instanceSessionId = process.env.PIDECK_SESSION_ID ?? "";
+	const runtimeId = process.env.PIDECK_RUNTIME_SECURITY_ID ?? "";
+
+	// Both events consult the same live snapshot and trusted Pi context. A scoped
+	// desktop runtime never falls back to the launch UUID after an unknown switch.
+	function policyFor(ctx: ExtensionContext) {
+		const loaded = loadSnapshot(instanceSnapshotPath);
+		if (loaded.kind === "unavailable") return { reason: loaded.reason };
+		if (loaded.kind !== "ready" || !loaded.snapshot.enabled) return {};
+		const config = loaded.snapshot;
+		let sessionId = instanceSessionId;
+		if (runtimeId) {
+			const bindings = config.runtimeSessions;
+			const binding = bindings && Object.hasOwn(bindings, runtimeId) ? bindings[runtimeId] : undefined;
+			try {
+				if (!binding || binding.piSessionId !== ctx.sessionManager?.getSessionId()) {
+					return { reason: "unverified-session" };
+				}
+			} catch {
+				return { reason: "unverified-session" };
+			}
+			sessionId = binding.sessionId;
+		}
+		const levelId = Object.hasOwn(config.sessionLevels, sessionId) ? config.sessionLevels[sessionId] : config.defaultLevelId;
+		return { level: resolveLevel(config, levelId) };
+	}
 
 	pi.on("before_agent_start", (event, ctx) => {
-		if (!instanceSnapshotPath) return undefined;
-		const result = loadSnapshot(instanceSnapshotPath);
-		if (result.kind !== "ready" || !result.snapshot.enabled) return undefined;
-		const config = result.snapshot;
-		const levelId = config.sessionLevels[instanceSessionId] ?? config.defaultLevelId;
-		const level = resolveLevel(config, levelId);
-		if (!level) return undefined;
-		const hint = buildSecurityHint(level);
+		const { reason, level } = policyFor(ctx);
+		const hint = reason === "unverified-session" ? "无法验证当前会话的桌面安全策略，受管工具将被阻止。"
+			: level ? buildSecurityHint(level) : undefined;
 		if (!hint) return undefined;
 		// Add only our section so later hooks can still work with the host's structured prompt.
 		const options = event.systemPromptOptions;
@@ -504,23 +535,13 @@ export default async function securityGateExtension(pi: ExtensionAPI) {
 		// 只管控受支持的工具名；其它自定义工具（web_search/todo/vision 等）放行
 		if (!MANAGED_TOOLS.has(tool)) return undefined;
 
-		if (!instanceSnapshotPath) return undefined;
-
-		const result = loadSnapshot(instanceSnapshotPath);
-		if (result.kind === "unconfigured") return undefined;
-
-		if (result.kind === "unavailable") {
+		const { reason, level } = policyFor(ctx);
+		if (reason) {
 			return {
 				block: true,
-				reason: `[SECURITY_POLICY_UNAVAILABLE] 安全策略不可用（${result.reason}），已阻止受管工具调用`,
+				reason: `[SECURITY_POLICY_UNAVAILABLE] 安全策略不可用（${reason}），已阻止受管工具调用`,
 			};
 		}
-
-		const config = result.snapshot;
-		if (!config.enabled) return undefined;
-
-		const levelId = config.sessionLevels[instanceSessionId] ?? config.defaultLevelId;
-		const level = resolveLevel(config, levelId);
 		if (!level || level.id === "off") return undefined;
 
 		const input = event.input as Record<string, unknown>;

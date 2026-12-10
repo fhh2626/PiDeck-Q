@@ -74,6 +74,14 @@ test("message mutation commands in SessionRuntimeInjector bind the pane's live o
   assert.doesNotMatch(runtimeInjector, /onDeleteMessage=\{canMutateActiveMessages \? services\.deleteMessage : undefined\}/);
 });
 
+test("the desktop hides only message fork for anonymous owners, not for fileless persistent drafts", () => {
+  assert.match(runtimeInjector, /const hasForkService = Boolean\(services\.forkFromUserMessage\)\s*&& !runtime\.currentSession\?\.noSession\s*&& !activeAgent\?\.noSession;/);
+  assert.match(runtimeInjector, /onForkMessage: hasForkService\s*\?/);
+  for (const action of ["Resend", "Edit", "Delete"]) {
+    assert.match(runtimeInjector, new RegExp(`const has${action}Service = Boolean\\(services\\.\\w+\\);`));
+  }
+});
+
 test("edit save dispatches captured callback and never gates on the current onEditMessage prop", () => {
   // 保存路径必须走 useTimelineMessageEdit 或 trackedEditSubmit，
   // 不得用当前 props.onEditMessage 拦截保存：runtime 消失时该 prop 为 undefined，

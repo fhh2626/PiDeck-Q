@@ -245,6 +245,7 @@ Result read(const QString &filePath, const QString &raw, qint64 mtimeMs, const C
     const QStringList lines = raw.split(QLatin1Char('\n'));
     QString latestSessionInfoName;
     QString forkParentSession;
+    QString piSessionId;
     bool hasSubagentChildMarker = false;
     QString name;
     QString projectPath;
@@ -287,8 +288,11 @@ Result read(const QString &filePath, const QString &raw, qint64 mtimeMs, const C
             }
             if (!candidate.isEmpty()) latestSessionInfoName = candidate;
         }
-        if (type == QLatin1String("session") && forkParentSession.isEmpty()) {
-            forkParentSession = optionalString(entry.value(QStringLiteral("parentSession")));
+        if (type == QLatin1String("session")) {
+            if (validEntries == 1) piSessionId = optionalString(entry.value(QStringLiteral("id")));
+            if (forkParentSession.isEmpty()) {
+                forkParentSession = optionalString(entry.value(QStringLiteral("parentSession")));
+            }
         }
         const QString customType = entry.value(QStringLiteral("customType")).toString();
         if (type == QLatin1String("custom") && customType.endsWith(QLatin1String(".child-session"))) {
@@ -475,6 +479,7 @@ Result read(const QString &filePath, const QString &raw, qint64 mtimeMs, const C
     summary.updatedAt = mtimeMs;
     summary.messageCount = messageCount;
     summary.source = source;
+    if (source == QLatin1String("pi")) summary.piSessionId = piSessionId;
     if (!codexSessionId.isEmpty()) summary.codexSessionId = codexSessionId;
     if (!codexThreadSource.isEmpty()) summary.codexThreadSource = codexThreadSource;
     if (!codexParentThreadId.isEmpty()) summary.codexParentThreadId = codexParentThreadId;

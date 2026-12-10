@@ -120,8 +120,22 @@ Bindings::Reservation Bindings::beginReplacement(const QString &sessionId, const
     return reservation;
 }
 
+void Bindings::reserveReplacementDestination(const Target &source, const QString &destination)
+{
+    if (!awaitingReplacementIdentity(source.sessionId, source.agentId)) {
+        throw failure(QStringLiteral("Session runtime replacement reservation lost: %1").arg(source.sessionId));
+    }
+    if (m_replacingSessions.contains(destination) || isActivating(destination)
+        || m_agentIdBySession.contains(destination)) {
+        throw failure(QStringLiteral("Session runtime target already owned: %1").arg(destination));
+    }
+    m_replacementDestinations.insert(source.sessionId, destination);
+    m_replacingSessions.insert(destination);
+}
+
 void Bindings::finishReplacement(const QString &sessionId, const QString &agentId)
 {
+    m_replacingSessions.remove(m_replacementDestinations.take(sessionId));
     m_replacingSessions.remove(sessionId);
     m_replacingAgents.remove(agentId);
     m_replacementTokens.remove(sessionId);
@@ -137,13 +151,20 @@ int Bindings::completeReplacement(const QString &sessionId, const QString &agent
     }
     assertNoLease(newSessionId, newAgentId);
     const QString owner = m_agentIdBySession.value(newSessionId);
-    if (!owner.isEmpty() && owner != newAgentId) {
+    if ((!owner.isEmpty() && owner != newAgentId)
+        || (m_replacingSessions.contains(newSessionId) && newSessionId != sessionId
+            && newSessionId != m_replacementDestinations.value(sessionId))) {
         throw failure(QStringLiteral("Session runtime target already bound: %1").arg(newSessionId));
     }
-    m_replacementTokens.remove(sessionId);
-    m_replacingSessions.remove(sessionId);
-    m_replacingAgents.remove(agentId);
-    return bind(newSessionId, newAgentId);
+    // The same process changes identity on fork/clone. Honor the reserved next
+    // generation as a floor, even when the child's catalog UUID is brand new.
+    const int previousGeneration = m_generationBySession.value(sessionId);
+    const int generationFloor = newAgentId == agentId ? previousGeneration : 0;
+    finishReplacement(sessionId, agentId);
+    const int generation = bind(newSessionId, newAgentId);
+    if (generation > generationFloor) return generation;
+    m_generationBySession.insert(newSessionId, generationFloor + 1);
+    return generationFloor + 1;
 }
 
 bool Bindings::isReplacing(const QString &sessionId, const QString &agentId) const

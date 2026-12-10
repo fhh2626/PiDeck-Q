@@ -126,7 +126,9 @@ void Coordinator::removeObserver(int token)
 void Coordinator::publishPiEvent(const QString &agentId, AgentSession &session,
                                  const QJsonObject &event)
 {
-    if (m_piObservers.isEmpty()) return;
+    // Raw LAN observers must not attribute a replacement's unbound events to the
+    // previous owner just because the agent process (and its ID) stayed the same.
+    if (m_piObservers.isEmpty() || !m_bindings.bindingForAgent(agentId, nullptr, nullptr)) return;
     const QString type = event.value(QStringLiteral("type")).toString();
     // The online gate from `AgentManager.handlePiEvent`: after an abort, late deltas are
     // dropped, but the run boundaries (`agent_start` / `agent_settled`) always pass —

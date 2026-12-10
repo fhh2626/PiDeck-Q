@@ -158,6 +158,12 @@ QJsonArray SessionCatalogStore::mergeScanned(const QString &projectId,
         }
         CatalogEntry &entry = next[index];
         summaryByEntryIndex.insert(entry.id, index);
+        // A scan can prove the ID of a newly discovered fork before its runtime
+        // binds. Never replace identity already captured by a runtime.
+        if (entry.piSessionId.isEmpty() && !summary.piSessionId.isEmpty()) {
+            entry.piSessionId = summary.piSessionId;
+            changed = true;
+        }
         // Restore model/thinking from the session file when the catalog lacks them.
         // An explicit user pick is already stored and must win.
         if (!entry.hasModel && summary.hasModel) {

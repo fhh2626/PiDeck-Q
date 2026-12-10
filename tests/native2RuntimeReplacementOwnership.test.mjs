@@ -125,22 +125,26 @@ test("fork keeps the reservation: activation during the fork handshake is refuse
 		projectPath: project.projectPath,
 		scenario: {
 			forkMessages: [{ entryId: "u1", text: "first question" }],
-			responses: { fork: { delayMs: 1200 } },
+			replacementState: { replyGate: "fork-state" },
 		},
 	});
 	const { record, target } = await session.activate("replacement-fork-race");
 
 	const forkPending = session.invoke("sessions:runtime-fork", [target, "u1"]);
-	await waitFor(
-		() => session.fake.commands().some((row) => row.command === "fork"),
-		20_000,
-		"fork RPC in flight",
-	);
-	const spawnCountBefore = spawns(session.fake);
-	const activated = await session.invoke("sessions:runtime-activate", [record.id]);
-	assert.equal(activated.payload.result.ok, false, JSON.stringify(activated.payload));
-	assert.equal(activated.payload.result.error.code, "SESSION_RUNTIME_CHANGED");
-	assert.equal(spawns(session.fake), spawnCountBefore, "the refused activation must not spawn any pi");
+	try {
+		await waitFor(() => {
+			const commands = session.fake.commands().map((row) => row.command);
+			const fork = commands.indexOf("fork");
+			return fork >= 0 && commands.slice(fork + 1).includes("get_state");
+		}, 20_000, "post-fork get_state in flight");
+		const spawnCountBefore = spawns(session.fake);
+		const activated = await session.invoke("sessions:runtime-activate", [record.id]);
+		assert.equal(activated.payload.result.ok, false, JSON.stringify(activated.payload));
+		assert.equal(activated.payload.result.error.code, "SESSION_RUNTIME_CHANGED");
+		assert.equal(spawns(session.fake), spawnCountBefore, "the refused activation must not spawn any pi");
+	} finally {
+		writeFileSync(`${session.fake.scenarioPath}.fork-state`, "released");
+	}
 
 	const forked = await forkPending;
 	assert.equal(forked.payload.result.ok, true, JSON.stringify(forked.payload));
@@ -149,8 +153,12 @@ test("fork keeps the reservation: activation during the fork handshake is refuse
 	assert.equal(value.runtimeGeneration, target.runtimeGeneration + 1);
 
 	await sleep(200);
-	const processes = await liveAgents(session, record.id);
+	assert.notEqual(value.targetSessionId, record.id);
+	assert.deepEqual(await boundRuntimes(session, record.id), []);
+	assert.deepEqual(await liveAgents(session, record.id), []);
+	const processes = await liveAgents(session, value.targetSessionId);
 	assert.equal(processes.length, 1, "a refused activation must not leave a competing pi process");
+	assert.equal(processes[0].agentId, target.agentId);
 });
 
 test("clone keeps the reservation and refuses activation without spawning a second pi", { timeout: 45_000 }, async (t) => {
@@ -173,11 +181,15 @@ test("clone keeps the reservation and refuses activation without spawning a seco
 	assert.equal(spawns(session.fake), spawnCountBefore, "a refused activation must not spawn any pi");
 	const cloned = await clonePending;
 	assert.equal(cloned.payload.result.ok, true, JSON.stringify(cloned.payload));
-	const bound = await boundRuntimes(session, record.id);
+	const childId = cloned.payload.result.value.targetSessionId;
+	assert.notEqual(childId, record.id);
+	assert.deepEqual(await boundRuntimes(session, record.id), []);
+	assert.deepEqual(await liveAgents(session, record.id), []);
+	const bound = await boundRuntimes(session, childId);
 	assert.equal(bound.length, 1);
 	assert.equal(bound[0].agentId, target.agentId, "clone keeps the process");
 	assert.equal(bound[0].runtimeGeneration, target.runtimeGeneration + 1);
-	assert.equal((await liveAgents(session, record.id)).length, 1);
+	assert.equal((await liveAgents(session, childId)).length, 1);
 });
 
 test("a file-backed activation that fails get_state reaps its runtime and keeps the catalog row", { timeout: 60_000 }, async (t) => {

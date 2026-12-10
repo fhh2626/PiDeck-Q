@@ -558,7 +558,9 @@ CatalogEntry SessionCatalogStore::ensureRuntimeTarget(const QString &projectId, 
                                                       const QString &source, const QString &environment,
                                                       const QString &filePath, const QString &wslDistro,
                                                       const QString &wslUser, const QString &importedSourceId,
-                                                      const QString &piSessionId)
+                                                      const QString &piSessionId,
+                                                      const std::function<bool(const CatalogEntry &)> &canReuse,
+                                                      bool publish, const QString &reservedId)
 {
     QMutexLocker<QRecursiveMutex> lock(&m_mutex);
     assertLoaded();
@@ -587,8 +589,11 @@ CatalogEntry SessionCatalogStore::ensureRuntimeTarget(const QString &projectId, 
         }
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
         if (found < 0) {
+            if (!reservedId.isEmpty() && (get(reservedId, nullptr))) {
+                throw ChannelError(QStringLiteral("Replacement session catalog UUID already belongs to another origin"));
+            }
             CatalogEntry entry;
-            entry.id = newUuid();
+            entry.id = reservedId.isEmpty() ? newUuid() : reservedId;
             entry.projectId = projectId;
             entry.originKey = originKey;
             entry.title = title;
@@ -602,11 +607,14 @@ CatalogEntry SessionCatalogStore::ensureRuntimeTarget(const QString &projectId, 
             entry.status = QStringLiteral("active");
             entry.createdAt = now;
             entry.updatedAt = now;
-            entries.append(entry);
+            if (publish) entries.append(entry);
             updated = entry;
-            return true;
+            return publish;
         }
         CatalogEntry &entry = entries[found];
+        if (canReuse && !canReuse(entry)) {
+            throw ChannelError(QStringLiteral("Replacement session catalog identity conflicts with an existing session"));
+        }
         entry.projectId = projectId;
         entry.originKey = originKey;
         entry.title = title;
@@ -620,7 +628,7 @@ CatalogEntry SessionCatalogStore::ensureRuntimeTarget(const QString &projectId, 
         entry.status = QStringLiteral("active");
         entry.updatedAt = now;
         updated = entry;
-        return true;
+        return publish;
     });
     return updated;
 }

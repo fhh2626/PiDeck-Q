@@ -377,6 +377,54 @@ if (!executable) {
 			throw new Error(`pending UI request ${requestId} never appeared`);
 		};
 
+		for (const failProjection of [false, true]) {
+			test(`replacement projection ${failProjection ? "failure retires the unready runtime" : "hides the parent transcript until the child is ready"}`, { timeout: 45_000 }, async (t) => {
+				const parentText = "private tail of parent transcript";
+				const childText = "authoritative child transcript";
+				const messages = (text) => ({ data: { messages: [{ role: "assistant", content: [{ type: "text", text }] }] } });
+				const session = await start(t, { scenario: { responses: { get_messages: [
+					messages(parentText),
+					{ ...(failProjection ? { error: "projection unavailable" } : messages(childText)), replyGate: "projection" },
+					messages(parentText),
+				] } } });
+				const { record, target } = await activate(session, `projection-${failProjection}`);
+				const snapshot = async () => {
+					const response = await api(session.port, "/api/state");
+					assert.equal(response.status, 200, response.body);
+					return response.json.messagesBySession;
+				};
+				assert.ok(JSON.stringify((await snapshot())[record.id]).includes(parentText));
+				const clone = session.invoke("sessions:runtime-clone", [target]);
+				await waitFor(() => session.fake.commands().filter(({ command }) => command === "get_messages").length === 2);
+				const rows = (await session.invoke("sessions:catalog-list", [PROJECT_ID])).payload.result;
+				const child = rows.find((row) => row.id !== record.id);
+				assert.equal(child, undefined, "a lazy child is not catalogued before projection succeeds");
+				const pendingSnapshot = await snapshot();
+				writeFileSync(`${session.fake.scenarioPath}.projection`, "released");
+				const replaced = (await clone).payload.result;
+				if (failProjection) {
+					assert.equal(replaced.ok, false, JSON.stringify(replaced));
+					assert.deepEqual((await session.invoke("sessions:runtime-list")).payload.result, []);
+					const metrics = (await session.invoke("system:process-metrics")).payload.result;
+					assert.equal(metrics.agents.some(({ agentId }) => agentId === target.agentId), false);
+					const afterFailure = (await session.invoke("sessions:catalog-list", [PROJECT_ID])).payload.result;
+					assert.deepEqual(afterFailure.map(({ id }) => id), [record.id]);
+					const reopened = (await session.invoke("sessions:runtime-activate", [record.id])).payload.result;
+					assert.equal(reopened.ok, true, JSON.stringify(reopened));
+					assert.notEqual(reopened.value.agentId, target.agentId);
+				} else {
+					assert.equal(replaced.ok, true, JSON.stringify(replaced));
+					const childId = replaced.value.targetSessionId;
+					assert.notEqual(childId, record.id);
+					const current = JSON.stringify((await snapshot())[childId]);
+					assert.ok(current.includes(childText));
+					assert.equal(current.includes(parentText), false);
+				}
+				if (replaced.ok) assert.equal(pendingSnapshot[replaced.value.targetSessionId], undefined,
+					"/api/state must not read the parent's live transcript under the unpublished child UUID");
+			});
+		}
+
 		/** The web client replies using the identity in /api/state, not runtime activation. */
 		const replyTo = ({ sessionId, requestId, agentId, runtimeGeneration }, response) => ({
 			sessionId, requestId, agentId, runtimeGeneration, response,

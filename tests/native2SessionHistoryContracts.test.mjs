@@ -148,7 +148,7 @@ if (executable) {
 			const scope = makeScope("copy");
 			const clonePath = join(scope.projectPath, "sessions", "copied.jsonl");
 			const { invoke, fixture, fake } = await startWithPi(t, scope, {
-				state: { sessionFile: clonePath },
+				cloneFile: clonePath,
 				responses: { clone: { data: { sessionId: "pi-clone" } } },
 			});
 			const source = timeline(scope.projectPath, {

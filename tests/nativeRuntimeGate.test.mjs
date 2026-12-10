@@ -114,6 +114,7 @@ test("native runtime gate builds the resolver's first target before enforcing fr
 	assert.equal(calls[2].options.env.PIDECK_BACKEND_TEST_EXECUTABLE, "build/windows/x64/debug/PiDeckBackend.exe");
 	assert.equal(calls[2].options.env.NODE_TEST_CONTEXT, undefined);
 	assert.ok(calls[2].args.includes("tests/native2FinalAnswerOrder.test.mjs"));
+	assert.ok(calls[2].args.includes("tests/native2ForkRuntimeIdentity.test.mjs"));
 	assert.ok(calls[2].args.includes("tests/native2ExtensionCommandSettlement.test.mjs"));
 	assert.ok(calls.every((call) => call.options.cwd === resolve(process.cwd())));
 	assert.ok(calls.every((call) => !call.args.includes("PiDeck-Q")), "the gate must not invoke host staging");

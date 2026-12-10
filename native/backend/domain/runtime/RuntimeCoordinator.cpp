@@ -81,6 +81,7 @@ void Coordinator::shutdown()
     }
     for (auto &entry : m_agents) {
         entry.second->close();
+        updateSecurityBinding(entry.first);
         if (m_deps.disposeRpcLog) m_deps.disposeRpcLog(entry.first);
     }
     m_agents.clear();
@@ -100,6 +101,7 @@ void Coordinator::forgetAgent(const QString &agentId)
     // a partially destroyed AgentSession or waiting for a cancelled version probe.
     const ReattachAttempt reattachment = m_reattachAttempts.take(agentId);
     m_agents.erase(agentId);
+    updateSecurityBinding(agentId);
     const auto pendingProjection = m_projectionLoads.constFind(agentId);
     if (pendingProjection != m_projectionLoads.cend()) {
         finishProjectionLoad(agentId, pendingProjection->ticket);

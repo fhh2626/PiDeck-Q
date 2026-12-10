@@ -312,7 +312,21 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 	const securityConfigPath = input.securityConfigPath ?? process.env.PIDECK_SECURITY_CONFIG;
 	// parentSessionId routes Pi messages, while session-level security is keyed by
 	// PiDeck's stable session UUID. In desktop children these are not the same ID.
-	const securitySessionId = input.securitySessionId ?? process.env.PIDECK_SESSION_ID ?? input.parentSessionId;
+	const runtimeSecurityId = process.env.PIDECK_RUNTIME_SECURITY_ID;
+	let securitySessionId = input.securitySessionId ?? process.env.PIDECK_SESSION_ID ?? input.parentSessionId;
+	if (runtimeSecurityId && securityConfigPath) {
+		// Before dropping the parent's runtime scope for an SDK child, resolve the
+		// current parent's UUID. On uncertainty retain the scope so the gate denies.
+		securitySessionId = undefined;
+		try {
+			const snapshot = JSON.parse(fs.readFileSync(securityConfigPath, "utf8"));
+			const binding = snapshot.runtimeSessions?.[runtimeSecurityId];
+			if (snapshot.schemaVersion === 1 && input.parentSessionId && binding?.piSessionId === input.parentSessionId
+				&& typeof binding.sessionId === "string" && binding.sessionId.trim()) {
+				securitySessionId = binding.sessionId;
+			}
+		} catch { /* The gate handles an unavailable snapshot. */ }
+	}
 	const securityGateExtensionPath = input.securityGateExtensionPath ?? resolveSecurityGateExtensionPath();
 	const securityActive = isSecurityPolicyActive(securityConfigPath);
 
@@ -339,6 +353,9 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 	const securityEnv: Record<string, string | undefined> = {};
 	if (securityActive && securityConfigPath) {
 		securityEnv.PIDECK_SECURITY_CONFIG = securityConfigPath;
+		// SDK child sessions use the explicit inherited level key, not the desktop
+		// parent runtime's Pi identity (even when they run in the same process).
+		if (runtimeSecurityId && securitySessionId) securityEnv.PIDECK_RUNTIME_SECURITY_ID = undefined;
 		if (securitySessionId) {
 			securityEnv.PIDECK_SESSION_ID = securitySessionId;
 		}

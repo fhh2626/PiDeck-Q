@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const RUNTIME_TESTS = [
 	"tests/native2FinalAnswerOrder.test.mjs",
+	"tests/native2ForkRuntimeIdentity.test.mjs",
 	"tests/native2ProjectionReplacementRace.test.mjs",
 	"tests/native2ProjectionDiagnostics.test.mjs",
 	"tests/native2ThinkingSegmentParity.test.mjs",

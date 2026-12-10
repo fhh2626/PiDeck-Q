@@ -17,6 +17,9 @@
  *     models: [...],            // get_available_models
  *     commands: [...],          // get_commands
  *     forkMessages: [...],      // get_fork_messages
+ *     forkFile, cloneFile,      // switched path reported by get_state (may not exist yet)
+ *     replacementJsonl: [...], // opt-in: fake Pi writes these entries when it switches
+ *     replacementState: { ... }, // get_state reply descriptor, only after a successful switch
  *     responses: { <command>: data | { error: "..." } | { delayMs, data, eventsBeforeReply?, replyGate? } | exitBeforeReply },
  *     turns: [ { ack: true|false, error, delayMs, replyGate, events: [ { delayMs, event } ] } ],
  *     bySession: { <deckSessionId>: <partial scenario> },
@@ -26,7 +29,7 @@
  * Every received command and every emitted event is appended to FAKE_PI_LOG as JSON
  * lines so a test can assert the exact protocol traffic.
  */
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const scenarioPath = process.env.FAKE_PI_SCENARIO ?? "";
@@ -75,6 +78,7 @@ log({
 		PIDECK_DESKTOP: process.env.PIDECK_DESKTOP ?? null,
 		PIDECK_UI_LANGUAGE: process.env.PIDECK_UI_LANGUAGE ?? null,
 		PIDECK_SECURITY_CONFIG: process.env.PIDECK_SECURITY_CONFIG ?? null,
+		PIDECK_RUNTIME_SECURITY_ID: process.env.PIDECK_RUNTIME_SECURITY_ID ?? null,
 		PIDECK_SECURITY_GATE_EXTENSION: process.env.PIDECK_SECURITY_GATE_EXTENSION ?? null,
 		PIDECK_PI_STANDALONE: process.env.PIDECK_PI_STANDALONE ?? null,
 		WSLENV: process.env.WSLENV ?? null,
@@ -144,6 +148,7 @@ const state = {
 };
 
 let turnIndex = 0;
+let replaced = false;
 /** Level the last `set_thinking_level` accepted; the default ack reports it back. */
 let thinkingAck = null;
 const pendingUi = new Map();
@@ -196,9 +201,9 @@ function defaultResponse(command) {
 		case "export_html":
 			return { path: scenario.exportPath ?? "C:/tmp/session.html" };
 		case "fork":
-			return { sessionId: `${state.sessionId}-fork`, sessionFile: scenario.forkFile ?? "" };
+			return { text: scenario.forkMessages?.[0]?.text ?? "", cancelled: false };
 		case "clone":
-			return { sessionId: `${state.sessionId}-clone`, sessionFile: scenario.cloneFile ?? "" };
+			return { cancelled: false };
 		case "extension_ui_response":
 			return {};
 		default:
@@ -282,7 +287,8 @@ lines.on("line", (line) => {
 		}
 		return;
 	}
-	const configured = configuredResponse(command);
+	const configured = command === "get_state" && replaced && scenario.replacementState
+		? scenario.replacementState : configuredResponse(command);
 	// Opt-in realism: `honorThinkingLevel` makes the fake keep the accepted level in its
 	// runtime state (so a later get_state reflects it). The ack always echoes the accepted
 	// level, which is what pi does; only a scenario that scripts `responses` may differ.
@@ -308,6 +314,19 @@ lines.on("line", (line) => {
 			return;
 		}
 		const data = configured?.data !== undefined ? configured.data : defaultResponse(command);
+		if ((command === "fork" || command === "clone") && !data?.cancelled) {
+			replaced = true;
+			const sessionArg = argv.indexOf("--session");
+			const sessionFile = state.sessionFile || (sessionArg >= 0 ? argv[sessionArg + 1] : "");
+			state.sessionFile = data?.sessionFile ?? scenario[`${command}File`]
+				?? (sessionFile ? `${sessionFile}.${command}.jsonl` : "");
+			state.sessionId = data?.sessionId ?? `${state.sessionId}-${command}`;
+			state.sessionName = data?.sessionName ?? "";
+			if (Array.isArray(scenario.replacementJsonl)) {
+				writeFileSync(state.sessionFile, `${scenario.replacementJsonl.map((entry) => JSON.stringify(entry)).join("\n")}\n`, { flag: "wx" });
+				log({ kind: "replacement-write", file: state.sessionFile });
+			}
+		}
 		respond(message.id, command, data);
 	};
 	// A fixture-owned file gate holds only this RPC reply while stdin keeps accepting

@@ -33,6 +33,7 @@ pilaunch::Request Coordinator::sessionLaunchRequest(const AgentSession &session,
     request.sessionPath = sessionPath;
     request.noSession = session.tab().noSession;
     request.securitySessionId = session.tab().deckSessionId;
+    request.securityRuntimeId = session.tab().id;
     request.securitySnapshotPath = m_deps.securitySnapshotPath;
     request.uiLocale = m_deps.uiLocale ? m_deps.uiLocale() : QString();
     request.wslExe = m_deps.services ? m_deps.services->wslExe : QString();
@@ -196,6 +197,7 @@ void Coordinator::reattachPrepared(const QString &agentId, const Target &target,
     // the actual launch context rather than preserving obsolete catalog metadata.
     session->tab().wslUser = actual.wslUser;
     session->tab().wslDistro = actual.wslDistro;
+    updateSecurityBinding(agentId);
     QString spawnError;
     if (!session->reattach(launch, &spawnError)) {
         done(false, spawnError, session->clientEpoch());
@@ -250,9 +252,7 @@ void Coordinator::reattachPrepared(const QString &agentId, const Target &target,
                 done(false, QStringLiteral("Session deletion is in progress"));
                 return;
             }
-            if (data.value(QStringLiteral("sessionId")).isString()) {
-                current->tab().piSessionId = data.value(QStringLiteral("sessionId")).toString();
-            }
+            current->tab().piSessionId = data.value(QStringLiteral("sessionId")).toString();
             const QString name = data.value(QStringLiteral("sessionName")).toString();
             if (!name.isEmpty()) current->tab().title = name;
             // Reconnected == pi accepts messages again, so the whole compaction gate can
@@ -283,6 +283,7 @@ void Coordinator::reattachPrepared(const QString &agentId, const Target &target,
                     done(false, QString::fromUtf8(failure.what()));
                     return;
                 }
+                updateSecurityBinding(agentId, target.sessionId, latest->tab().piSessionId);
                 latest->refreshFileVersion();
                 emitState();
                 done(true, QString());

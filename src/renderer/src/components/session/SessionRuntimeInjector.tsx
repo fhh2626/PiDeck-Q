@@ -158,7 +158,10 @@ export const SessionRuntimeInjector = React.memo(function SessionRuntimeInjector
   const hasResendService = Boolean(services.resendUserMessage);
   const hasEditService = Boolean(services.editMessage);
   const hasDeleteService = Boolean(services.deleteMessage);
-  const hasForkService = Boolean(services.forkFromUserMessage);
+  // Fileless persistent drafts can fork; only --no-session owners cannot.
+  const hasForkService = Boolean(services.forkFromUserMessage)
+    && !runtime.currentSession?.noSession
+    && !activeAgent?.noSession;
 
   const messageActions = React.useMemo(() => {
     if (!canDispatchMessageMutation || !messageCommandTarget) {

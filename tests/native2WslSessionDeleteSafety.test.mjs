@@ -487,6 +487,31 @@ if (resolveBackendExecutable() && launcher) {
     assert.ok(restored.runtimeGeneration > target.runtimeGeneration);
     assert.equal((await f.invoke("sessions:runtime-state", [restored])).payload.result.ok, true);
   });
+  test("a WSL fork binds the Linux child path reported by get_state", { skip: wslRuntimeSkip }, async (t) => {
+    const f = await fixture(t);
+    const parentPath = `${linuxRoot}/unrelated.jsonl`;
+    const childPath = `${linuxRoot}/Unrelated.jsonl`;
+    f.patchScenario({ runtimePi: true, runtimeReportedPath: parentPath, runtimeReplacementPath: childPath });
+    const catalog = (await f.invoke("sessions:catalog-list", ["wsl-safe"])).payload.result;
+    const parent = catalog.find((row) => row.filePath === parentPath);
+    assert.ok(parent);
+    const activation = (await f.invoke("sessions:runtime-activate", [parent.id])).payload.result;
+    assert.equal(activation.ok, true, JSON.stringify(activation));
+    const fork = (await f.invoke("sessions:runtime-fork", [activation.value, "u1"])).payload.result;
+    assert.equal(fork.ok, true, JSON.stringify(fork));
+    assert.equal(fork.value.text, "edit in WSL");
+    assert.notEqual(fork.value.targetSessionId, parent.id);
+    const rows = (await f.invoke("sessions:catalog-list", ["wsl-safe"])).payload.result;
+    const child = rows.find((row) => row.id === fork.value.targetSessionId);
+    assert.equal(child?.filePath, childPath);
+    assert.equal(child.environment, parent.environment);
+    assert.equal(child.wslDistro, parent.wslDistro);
+    assert.equal(child.wslUser, parent.wslUser);
+    assert.ok(existsSync(join(f.sessions, "unrelated.jsonl")), "the parent file must remain untouched");
+    const runtimes = (await f.invoke("sessions:runtime-list", [])).payload.result;
+    assert.deepEqual(runtimes.map((r) => [r.sessionId, r.agentId, r.sessionPath]),
+      [[child.id, activation.value.agentId, childPath]]);
+  });
   test("a fileless WSL activation can finish while an unrelated deletion resolves identities", { skip: wslRuntimeSkip }, async (t) => {
     const f = await fixture(t);
     const created = await f.invoke("sessions:create-anonymous", [{ projectId: "wsl-safe", title: "In memory" }]);

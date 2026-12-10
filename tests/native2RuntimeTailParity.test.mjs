@@ -213,8 +213,14 @@ if (executable) {
 		test("a cancelled fork restores the binding and drops the pending ask", async (t) => {
 			const { invoke, fake, record, target, baseUrl, token } = await start(t, {
 				scenario: {
-					responses: { fork: { data: { cancelled: true } } },
-					turns: [{ ack: true, events: askEvents("ask-fork") }],
+					// Exercise dropping an ask without starting an unfinished prompt turn,
+					// which is now independently refused before the fork RPC.
+					responses: {
+						fork: { data: { cancelled: true } },
+						get_commands: { data: { commands: [] }, eventsBeforeReply: [
+							{ type: "extension_ui_request", id: "ask-fork", method: "input", title: "Name?" },
+						] },
+					},
 				},
 			});
 			const sse = new SseClient(`${baseUrl}__pideck/events?token=${encodeURIComponent(token)}`);
@@ -226,13 +232,8 @@ if (executable) {
 				agentId: target.agentId,
 				runtimeGeneration: generation,
 			});
-			await invoke("sessions:send-prompt", [{
-				sessionId: record.id,
-				requestId: "ask-fork-turn",
-				message: "ask me",
-				agentId: target.agentId,
-				runtimeGeneration: target.runtimeGeneration,
-			}]);
+			const commands = await invoke("sessions:runtime-commands", [targetOf()]);
+			assert.equal(commands.payload.result.ok, true, JSON.stringify(commands.payload));
 			await waitForFrame(sse, (frame) => frame.payload.channel === "sessions:runtime-event"
 				&& frame.payload.args[0].sourceChannel === "agents:ui-request"
 				&& frame.payload.args[0].payload.requestId === "ask-fork");
