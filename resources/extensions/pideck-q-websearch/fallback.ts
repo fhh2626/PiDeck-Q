@@ -4,6 +4,7 @@ import type {
 	WebSearchFallbackRequest,
 	WebSearchResult,
 } from "./extension-runtime";
+import { fetchForWebSearch } from "./proxyFetch.mjs";
 
 const MAX_RESULTS = 5;
 const MAX_BODY_CHARS = 2_000_000;
@@ -243,10 +244,10 @@ function requestTextWithTimeout(
 			return;
 		}
 		fetchImpl(url, { ...init, signal: controller.signal })
-			.then(async (response) => ({
-				response,
-				text: response.ok ? await readLimitedText(response) : "",
-			}))
+			.then(async (response) => {
+				if (!response.ok) await response.body?.cancel().catch(() => {});
+				return { response, text: response.ok ? await readLimitedText(response) : "" };
+			})
 			.then(succeed, (error: unknown) => fail(error instanceof Error ? error : new Error(String(error))));
 	});
 }
@@ -282,7 +283,10 @@ function firecrawlProvider(fetchImpl: typeof fetch, timeoutMs: number): Fallback
 				body: JSON.stringify({ query, limit: MAX_RESULTS, sources: ["web"] }),
 			}, signal, timeoutMs);
 			if (!response.ok) throw new Error(`HTTP ${response.status}`);
-			return parseFirecrawlResults(JSON.parse(text));
+			let payload: unknown;
+			try { payload = JSON.parse(text); }
+			catch { throw new Error("invalid JSON response"); } // JSON parser errors can quote the response body.
+			return parseFirecrawlResults(payload);
 		},
 	};
 }
@@ -298,7 +302,7 @@ function formatAnswer(provider: string, results: readonly SearchResultItem[]): s
 
 /** Create the fixed fallback chain: DuckDuckGo, Bing, Brave, then Firecrawl Keyless. */
 export function createSequentialWebSearchFallback(
-	fetchImpl: typeof fetch = fetch,
+	fetchImpl: typeof fetch = fetchForWebSearch,
 	options: SequentialFallbackOptions = {},
 ): WebSearchFallback {
 	const configuredTimeout = options.providerTimeoutMs;

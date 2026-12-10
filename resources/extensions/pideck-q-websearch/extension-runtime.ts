@@ -7,6 +7,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createSequentialWebSearchFallback } from "./fallback";
+import { fetchForWebSearch } from "./proxyFetch.mjs";
 
 const SUPPORTED_APIS = new Set(["openai-responses", "openai-codex-responses"]);
 const MAX_SSE_TEXT_CHARS = 4_000_000;
@@ -102,13 +103,6 @@ function unique(values: readonly string[]): string[] {
 	return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
 }
 
-function nestedMessage(value: unknown): string | undefined {
-	if (!isRecord(value)) return undefined;
-	const direct = stringValue(value.message);
-	if (direct) return direct;
-	return nestedMessage(value.error) ?? nestedMessage(value.incomplete_details);
-}
-
 /** Build the Responses endpoint from Pi's active model descriptor. */
 export function buildWebSearchUrl(baseUrl: string, api: string): string {
 	const normalized = baseUrl.trim().replace(/\/+$/, "");
@@ -147,11 +141,11 @@ export async function resolveWebSearchRuntime(
 	try {
 		// Keep the registry receiver: alternate Pi/OpenCodex registries may use instance state.
 		auth = await registry.getApiKeyAndHeaders(model);
-	} catch (error) {
-		return { ok: false, reason: "auth-failed", message: `Failed to resolve model authentication: ${errorMessage(error)}` };
+	} catch {
+		return { ok: false, reason: "auth-failed", message: "Failed to resolve model authentication." };
 	}
 	if (!isRecord(auth) || auth.ok !== true) {
-		return { ok: false, reason: "auth-failed", message: nestedMessage(auth) ?? "Model authentication is unavailable." };
+		return { ok: false, reason: "auth-failed", message: "Model authentication is unavailable." };
 	}
 
 	const headers: Record<string, string> = {};
@@ -239,7 +233,7 @@ function consumeResponsesEvent(value: unknown, accumulator: SearchAccumulator): 
 		accumulator.failure = {
 			ok: false,
 			reason: "upstream-incomplete",
-			message: nestedMessage(value.response) ?? "The web search response was incomplete.",
+			message: "The web search response was incomplete.",
 		};
 		return;
 	}
@@ -247,7 +241,7 @@ function consumeResponsesEvent(value: unknown, accumulator: SearchAccumulator): 
 		accumulator.failure = {
 			ok: false,
 			reason: "upstream-failed",
-			message: nestedMessage(value.response) ?? nestedMessage(value) ?? "The web search response failed.",
+			message: "The web search response failed.",
 		};
 	}
 }
@@ -267,17 +261,24 @@ function consumeSseBlock(block: string, accumulator: SearchAccumulator): void {
 	}
 }
 
+function hasResponsesTerminal(accumulator: SearchAccumulator): boolean {
+	return accumulator.responseCompleted || accumulator.failure !== undefined;
+}
+
+/** Consume complete events, leaving partial lines buffered and ignoring anything after a terminal. */
 function consumeCompleteSseBlocks(buffer: string, accumulator: SearchAccumulator): string {
 	let remainder = buffer;
 	for (;;) {
 		const match = /\r?\n\r?\n/.exec(remainder);
 		if (!match || match.index === undefined) return remainder;
 		consumeSseBlock(remainder.slice(0, match.index), accumulator);
+		if (hasResponsesTerminal(accumulator)) return "";
 		remainder = remainder.slice(match.index + match[0].length);
 	}
 }
 
-async function parseResponsesStream(body: ReadableStream<Uint8Array>): Promise<SearchAccumulator | WebSearchFailure> {
+/** Read until the first terminal, EOF, cancellation, or the existing decoded-text limit. */
+async function parseResponsesStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<SearchAccumulator | WebSearchFailure> {
 	const accumulator: SearchAccumulator = {
 		queries: [],
 		sources: [],
@@ -289,28 +290,46 @@ async function parseResponsesStream(body: ReadableStream<Uint8Array>): Promise<S
 	const reader = body.getReader();
 	const decoder = new TextDecoder();
 	let buffer = "";
-	let decodedChars = 0;
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		const decoded = decoder.decode(value, { stream: true });
-		decodedChars += decoded.length;
-		if (decodedChars > MAX_SSE_TEXT_CHARS) {
-			await reader.cancel();
-			return { ok: false, reason: "response-too-large", message: "The web search response exceeded the safety limit." };
+	let remaining = MAX_SSE_TEXT_CHARS;
+	let reachedEof = false;
+	let cancelled = false;
+	const cancel = () => {
+		if (cancelled) return;
+		cancelled = true;
+		// Initiate cleanup even if the source never acknowledges cancellation.
+		void reader.cancel().catch(() => {});
+	};
+	signal.addEventListener("abort", cancel, { once: true });
+	try {
+		for (;;) {
+			signal.throwIfAborted();
+			const { done, value } = await reader.read();
+			signal.throwIfAborted();
+			reachedEof = done;
+			const decoded = done ? decoder.decode() : decoder.decode(value, { stream: true });
+			// Count text through the terminal regardless of how transport chunks are split.
+			buffer = consumeCompleteSseBlocks(buffer + decoded.slice(0, remaining), accumulator);
+			if (hasResponsesTerminal(accumulator)) return accumulator;
+			remaining -= decoded.length;
+			if (remaining < 0) {
+				return { ok: false, reason: "response-too-large", message: "The web search response exceeded the safety limit." };
+			}
+			if (done) {
+				if (buffer.trim()) consumeSseBlock(buffer, accumulator);
+				return accumulator;
+			}
 		}
-		buffer = consumeCompleteSseBlocks(buffer + decoded, accumulator);
+	} finally {
+		signal.removeEventListener("abort", cancel);
+		if (!reachedEof) cancel();
+		reader.releaseLock();
 	}
-	buffer += decoder.decode();
-	buffer = consumeCompleteSseBlocks(buffer, accumulator);
-	if (buffer.trim()) consumeSseBlock(buffer, accumulator);
-	return accumulator;
 }
 
 /** Execute the common Responses web-search request used by OpenAI and OpenCodex. */
 export async function executeResponsesWebSearch(
 	request: WebSearchRequest,
-	fetchImpl: typeof fetch = fetch,
+	fetchImpl: typeof fetch = fetchForWebSearch,
 ): Promise<WebSearchResult> {
 	if (request.signal.aborted) return { ok: false, reason: "aborted", message: "Web search was cancelled." };
 	let response: Response;
@@ -335,11 +354,13 @@ export async function executeResponsesWebSearch(
 		return { ok: false, reason: "transport-error", message: `Web search request failed: ${errorMessage(error)}` };
 	}
 	if (!response.ok) {
-		const responseText = await response.text().catch(() => "");
+		// An upstream error body can echo private request headers. Report only the status.
+		await response.body?.cancel().catch(() => {});
+		if (request.signal.aborted) return { ok: false, reason: "aborted", message: "Web search was cancelled." };
 		return {
 			ok: false,
 			reason: "http-error",
-			message: responseText.trim() || `Web search upstream returned HTTP ${response.status}.`,
+			message: `Web search upstream returned HTTP ${response.status}.`,
 			status: response.status,
 		};
 	}
@@ -349,11 +370,12 @@ export async function executeResponsesWebSearch(
 
 	let parsed: SearchAccumulator | WebSearchFailure;
 	try {
-		parsed = await parseResponsesStream(response.body);
+		parsed = await parseResponsesStream(response.body, request.signal);
 	} catch (error) {
 		if (request.signal.aborted) return { ok: false, reason: "aborted", message: "Web search was cancelled." };
 		return { ok: false, reason: "invalid-response", message: `Failed to read the web search response: ${errorMessage(error)}` };
 	}
+	if (request.signal.aborted) return { ok: false, reason: "aborted", message: "Web search was cancelled." };
 	if ("ok" in parsed) return parsed;
 	if (parsed.failure) return parsed.failure;
 	if (!parsed.responseCompleted) {
@@ -379,7 +401,7 @@ export async function runWebSearch(
 	request: WebSearchRequest,
 	dependencies: WebSearchDependencies = {},
 ): Promise<WebSearchResult> {
-	const primary = await executeResponsesWebSearch(request, dependencies.fetch ?? fetch);
+	const primary = await executeResponsesWebSearch(request, dependencies.fetch);
 	// Cancellation is a user decision, not an upstream failure eligible for fallback.
 	if (primary.ok || primary.reason === "aborted" || !dependencies.fallback) return primary;
 	try {

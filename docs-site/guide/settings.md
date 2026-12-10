@@ -50,6 +50,8 @@ PiDeck 区分两类代理：
 
 这种拆分可以避免桌面端检测和 Agent 执行互相干扰。
 
+内置 `web_search` 可在 Agent 进程中仅通过 `ALL_PROXY=socks5h://…`（不设置 `HTTP_PROXY` / `HTTPS_PROXY`）代理主 Responses 搜索及备用搜索，并遵循 `NO_PROXY`。这不会代理普通模型调用，也不会改变 Pi 1.9.0 在加载扩展前不接受 SOCKS5h `HTTP_PROXY` / `HTTPS_PROXY` 的限制。
+
 ## 外部编辑器管理
 
 设置中新增“编辑器”配置页，支持检测、启用/禁用和配置系统中的外部编辑器。

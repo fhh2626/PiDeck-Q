@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { fetchForWebSearch } from "../resources/extensions/pideck-q-websearch/proxyFetch.mjs";
 import test from "node:test";
 import ts from "typescript";
 import vm from "node:vm";
@@ -26,6 +27,7 @@ function loadExtension() {
 		if (specifier === "./fallback") {
 			return { createSequentialWebSearchFallback: () => ({ async search() { throw new Error("unused default fallback"); } }) };
 		}
+		if (specifier === "./proxyFetch.mjs") return { fetchForWebSearch };
 		return require(specifier);
 	};
 	vm.runInNewContext(output, {
@@ -166,6 +168,87 @@ test("an incomplete Responses terminal is returned as a structured failure", asy
 	);
 	assert.equal(result.ok, false);
 	assert.equal(result.reason, "upstream-incomplete");
+});
+
+for (const [type, reason] of [
+	["response.completed", undefined], ["response.failed", "upstream-failed"],
+	["response.incomplete", "upstream-incomplete"], ["error", "upstream-failed"],
+]) {
+	test(`Responses stops at ${type} without EOF or waiting for cancellation acknowledgement`, { timeout: 2000 }, async () => {
+		let cancellations = 0;
+		const body = new ReadableStream({
+			start(controller) {
+				const payload = event({ type: "response.web_search_call.completed" })
+					+ event({ type: "response.output_text.done", text: "Local answer" })
+					+ event({ type }) + event({ type: "response.failed" });
+				controller.enqueue(new TextEncoder().encode(payload));
+			},
+			cancel() { cancellations++; return new Promise(() => {}); },
+		});
+		const result = await extension.executeResponsesWebSearch(
+			{ runtime, query: "q", signal: new AbortController().signal }, async () => new Response(body),
+		);
+		assert.equal(cancellations, 1);
+		assert.equal(body.locked, false);
+		assert.equal(result.ok, reason === undefined);
+		assert.equal(reason === undefined ? result.answer : result.reason, reason ?? "Local answer");
+	});
+}
+
+test("Responses still rejects EOF without a terminal event", async () => {
+	const result = await extension.executeResponsesWebSearch(
+		{ runtime, query: "q", signal: new AbortController().signal },
+		async () => streamResponse([event({ type: "response.web_search_call.completed" }), "data: [DONE]\n\n"]),
+	);
+	assert.equal(result.reason, "invalid-response");
+});
+
+test("Responses abort cancels a pending read and suppresses fallback", { timeout: 2000 }, async () => {
+	const controller = new AbortController();
+	let cancellations = 0;
+	let fallbackCalls = 0;
+	const body = new ReadableStream({
+		pull() { queueMicrotask(() => controller.abort()); },
+		cancel() { cancellations++; },
+	});
+	const result = await extension.runWebSearch({ runtime, query: "q", signal: controller.signal }, {
+		fetch: async () => new Response(body),
+		fallback: { async search() { fallbackCalls++; } },
+	});
+	assert.equal(result.reason, "aborted");
+	assert.equal(cancellations, 1);
+	assert.equal(body.locked, false);
+	assert.equal(fallbackCalls, 0);
+});
+
+test("Responses size limit still applies before a terminal event", { timeout: 2000 }, async () => {
+	let cancellations = 0;
+	const body = new ReadableStream({
+		start(controller) {
+			controller.enqueue(new TextEncoder().encode(`:${"x".repeat(4_000_000)}\n\n${event({ type: "response.completed" })}`));
+		},
+		cancel() { cancellations++; return new Promise(() => {}); },
+	});
+	const result = await extension.executeResponsesWebSearch(
+		{ runtime, query: "q", signal: new AbortController().signal }, async () => new Response(body),
+	);
+	assert.equal(result.reason, "response-too-large");
+	assert.equal(cancellations, 1);
+	assert.equal(body.locked, false);
+});
+
+test("Responses failures do not expose upstream text that could echo authentication", async () => {
+	const request = { runtime, query: "q", signal: new AbortController().signal };
+	const reflected = `Reflected header: ${runtime.headers.authorization}`;
+	const http = await extension.executeResponsesWebSearch(request, async () => new Response(reflected, { status: 401 }));
+	assert.equal(http.reason, "http-error");
+	assert.equal(http.status, 401);
+	assert.doesNotMatch(http.message, /Reflected header|Bearer test/);
+	const sse = await extension.executeResponsesWebSearch(request, async () => streamResponse([
+		event({ type: "error", message: reflected }),
+	]));
+	assert.equal(sse.reason, "upstream-failed");
+	assert.doesNotMatch(sse.message, /Reflected header|Bearer test/);
 });
 
 test("runWebSearch invokes an explicitly supplied fallback after primary failure", async () => {

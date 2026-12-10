@@ -109,9 +109,9 @@ function decodedBody(incoming, headers) {
 }
 
 /** Use a per-request agent so this extension never changes the host's global transport. */
-async function requestViaSocks(url, proxy, { headers, signal } = {}) {
+export async function requestViaSocks(url, proxy, { method = "GET", headers, body, signal } = {}, label = "WebFetch", idleTimeoutMs = SOCKS_TIMEOUT_MS) {
 	signal?.throwIfAborted();
-	if (url.username || url.password) throw new TypeError("WebFetch URLs cannot contain credentials");
+	if (url.username || url.password) throw new TypeError(`${label} URLs cannot contain credentials`);
 	const secure = url.protocol === "https:";
 	const request = secure ? httpsRequest : httpRequest;
 	const requestHeaders = new Headers(headers);
@@ -125,6 +125,7 @@ async function requestViaSocks(url, proxy, { headers, signal } = {}) {
 			agent.createConnection = () => socket;
 			const req = request(url, {
 				agent,
+				method,
 				headers: Object.fromEntries(requestHeaders),
 				signal,
 			}, (incoming) => {
@@ -134,7 +135,7 @@ async function requestViaSocks(url, proxy, { headers, signal } = {}) {
 					for (let i = 0; i < incoming.rawHeaders.length; i += 2) {
 						responseHeaders.append(incoming.rawHeaders[i], incoming.rawHeaders[i + 1]);
 					}
-					const noBody = NO_BODY_STATUSES.has(status);
+					const noBody = method === "HEAD" || NO_BODY_STATUSES.has(status);
 					if (noBody) incoming.resume();
 					resolve(new Response(noBody ? null : decodedBody(incoming, responseHeaders), {
 						status, statusText: incoming.statusMessage, headers: responseHeaders,
@@ -148,10 +149,10 @@ async function requestViaSocks(url, proxy, { headers, signal } = {}) {
 			// Node routes 101 through this event, outside the normal response callback.
 			req.once("upgrade", (_incoming, upgraded) => {
 				upgraded.destroy();
-				reject(Object.assign(new Error("WebFetch does not support HTTP protocol upgrades."), { code: "SOCKS_HTTP_UPGRADE_UNSUPPORTED" }));
+				reject(Object.assign(new Error(`${label} does not support HTTP protocol upgrades.`), { code: "SOCKS_HTTP_UPGRADE_UNSUPPORTED" }));
 			});
-			req.setTimeout(SOCKS_TIMEOUT_MS, () => req.destroy(new Error("WebFetch request timed out")));
-			req.end();
+			req.setTimeout(idleTimeoutMs, () => req.destroy(new Error(`${label} request timed out`)));
+			req.end(body ?? undefined);
 		});
 	} catch (error) {
 		socket?.destroy();
@@ -161,8 +162,15 @@ async function requestViaSocks(url, proxy, { headers, signal } = {}) {
 		}
 		// Proxy URLs may contain credentials. Do not surface the URL or the library's error object.
 		const code = typeof error?.code === "string" && /^[A-Z][A-Z0-9_]*$/.test(error.code) ? ` (${error.code})` : "";
-		throw new Error(`WebFetch SOCKS5h request failed${code}. Check the proxy address, credentials, and connectivity.`);
+		throw new Error(`${label} SOCKS5h request failed${code}. Check the proxy address, credentials, and connectivity.`);
 	}
+}
+
+/** Preserve WebFetch's existing per-destination proxy and bypass policy. */
+function selectSocksProxy(url) {
+	if (bypassBareIpv6(url)) return "";
+	const proxy = getProxyForUrl(url);
+	return isSocks5h(proxy) ? proxy : "";
 }
 
 /** Preserve native fetch except for hosts selected by a SOCKS5h proxy configuration. */
@@ -173,8 +181,8 @@ export async function fetchForWebfetch(input, options = {}) {
 	// A direct first hop can lead to a host that requires SOCKS. Reselect for every hop.
 	for (let redirects = 0; ; redirects++) {
 		if (url.protocol !== "http:" && url.protocol !== "https:") throw new TypeError("WebFetch requires an HTTP or HTTPS URL");
-		const proxy = getProxyForUrl(url);
-		const response = isSocks5h(proxy) && !bypassBareIpv6(url)
+		const proxy = selectSocksProxy(url);
+		const response = proxy
 			? await requestViaSocks(url, proxy, options)
 			: await fetch(url.href, { ...options, redirect: "manual" });
 		const location = response.headers.get("location");

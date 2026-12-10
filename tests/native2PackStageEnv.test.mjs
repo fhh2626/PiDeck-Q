@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import { DEFAULT_PACK_STAGE, resolvePackStage } from "../scripts/verify-pack-stage.mjs";
 import { requirePackagedHost } from "./helpers/native2PackagedHost.mjs";
+import { PACKAGED_EXTENSION_FIXTURE_FILES, WEBSEARCH_RUNTIME_FILES } from "./helpers/packagedExtensionFixture.mjs";
 
 /**
  * `npm run pack` must be able to produce and verify a measurement stage
@@ -40,6 +41,14 @@ async function put(path, content = "fixture\n") {
 	await writeFile(path, content);
 }
 
+const webSearchSource = (file) => readFile(join(REPO_ROOT, "resources", "extensions", file));
+
+async function putExtensionFixtures(extensions) {
+	for (const file of PACKAGED_EXTENSION_FIXTURE_FILES) {
+		await put(join(extensions, file), WEBSEARCH_RUNTIME_FILES.includes(file) ? await webSearchSource(file) : undefined);
+	}
+}
+
 function isolatedEnv(extra = {}) {
 	const env = { ...process.env };
 	delete env.PIDECK_STAGE_DIR;
@@ -51,12 +60,13 @@ function runCli(args, env) {
 }
 
 /** Minimal C++ stage that satisfies the shared package definition (same shape as the default-kind suite). */
-async function makeCppStage() {
+async function makeCppStage({ withExtensions = true } = {}) {
 	const root = await tempDir("pideck-pack-stage-");
 	await put(join(root, "app", "renderer", "index.html"), "<!doctype html><html><body>index</body></html>\n");
 	await put(join(root, "app", "renderer", "web.html"), "<!doctype html><html><body>web</body></html>\n");
 	await put(join(root, process.platform === "win32" ? "PiDeckBackend.exe" : "PiDeckBackend"), "MZfixture\0Qt6Core.dll\0");
 	await put(join(root, "Qt6Core.dll"), "MZfixture\n");
+	if (withExtensions) await putExtensionFixtures(join(root, "resources", "extensions"));
 	return root;
 }
 
@@ -101,6 +111,58 @@ describe("native2 pack stage selection (PIDECK_STAGE_DIR)", () => {
 		assert.match(result.stdout, /Build artifacts verified/);
 		assert.ok(result.stdout.includes(stage), `verification must name the env-selected stage: ${result.stdout}`);
 		assert.doesNotMatch(result.stdout, /release[\\/]win-unpacked/);
+	});
+
+	test("CLI rejects a missing extensions directory and missing or empty WebSearch runtime files", async () => {
+		const stage = await makeCppStage({ withExtensions: false });
+		const extensions = join(stage, "resources", "extensions");
+		const files = WEBSEARCH_RUNTIME_FILES;
+		const verify = () => {
+			const result = runCli(["--json"], isolatedEnv({ PIDECK_STAGE_DIR: stage }));
+			assert.equal(result.status, 1, result.stdout + result.stderr);
+			return JSON.parse(result.stdout).errors;
+		};
+		const missingExtensions = verify();
+		for (const file of files) assert.ok(missingExtensions.some((error) => error.startsWith("Missing packaged websearch file:") && error.endsWith(join(file))));
+		await putExtensionFixtures(extensions);
+		for (const file of files) {
+			const path = join(extensions, file);
+			await rm(path);
+			assert.ok(verify().some((error) => error.startsWith("Missing packaged websearch file:") && error.endsWith(join(file))));
+			await put(path, "");
+			assert.ok(verify().some((error) => error.startsWith("Empty or invalid websearch file:") && error.endsWith(join(file))));
+			await put(path, await webSearchSource(file));
+		}
+	});
+
+	for (const file of WEBSEARCH_RUNTIME_FILES) {
+		test(`CLI rejects a non-empty, same-size stale WebSearch file: ${file}`, async () => {
+			const stage = await makeCppStage();
+			const stale = await webSearchSource(file);
+			stale[0] ^= 1;
+			await put(join(stage, "resources", "extensions", file), stale);
+			const result = runCli(["--json"], isolatedEnv({ PIDECK_STAGE_DIR: stage }));
+			assert.equal(result.status, 1, result.stdout + result.stderr);
+			assert.ok(JSON.parse(result.stdout).errors.some((error) =>
+				error.startsWith("Packaged websearch file differs from build input:") && error.endsWith(join(file))));
+		});
+	}
+
+	test("CLI rejects missing WebSearch build inputs under the specified repo root", async () => {
+		const stage = await makeCppStage();
+		const repo = await tempDir("pideck-pack-stage-source-");
+		const missing = WEBSEARCH_RUNTIME_FILES.at(-1);
+		for (const file of WEBSEARCH_RUNTIME_FILES) {
+			await put(join(repo, "resources", "extensions", file), await webSearchSource(file));
+		}
+		const verify = () => runCli(["--repo-root", repo, "--json"], isolatedEnv({ PIDECK_STAGE_DIR: stage }));
+		const matching = verify();
+		assert.equal(matching.status, 0, matching.stdout + matching.stderr);
+		await rm(join(repo, "resources", "extensions", missing));
+		const result = verify();
+		assert.equal(result.status, 1, result.stdout + result.stderr);
+		assert.ok(JSON.parse(result.stdout).errors.some((error) =>
+			error.startsWith("Missing websearch build input:") && error.endsWith(join(missing))));
 	});
 
 	test("CLI fails with a structured error for a missing stage", async () => {
