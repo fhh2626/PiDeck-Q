@@ -30,6 +30,7 @@ import { workflowGraphStageNodes } from "../shared/workflow-graph.ts";
 import { formatTimeoutRecoveryLines } from "../shared/mutation-evidence.ts";
 import { formatWorkflowChecklistText, projectWorkflowChecklist } from "../../workflows/workflow-checklist.ts";
 import { validHostStepNodes } from "../shared/host-step-status.ts";
+import { hasUnconfirmedForegroundExit } from "../foreground/foreground-history.ts";
 
 interface RunStatusParams {
 	action?: string;
@@ -191,7 +192,7 @@ function rememberedForegroundChildOutput(child: ForegroundResumeRun["children"][
 	return child.finalOutput ?? "";
 }
 
-function formatRememberedForegroundStatus(run: ForegroundResumeRun): string {
+function formatRememberedForegroundStatus(run: ForegroundResumeRun, state: SubagentState): string {
 	const lines = [
 		`Run: ${run.runId}`,
 		"State: remembered foreground",
@@ -203,7 +204,7 @@ function formatRememberedForegroundStatus(run: ForegroundResumeRun): string {
 		const output = rememberedForegroundChildOutput(child).trim().split(/\r?\n/).find((line) => line.trim());
 		const parts = [
 			`${child.index + 1}. ${child.sessionName?.trim() || child.agent} ${child.status}`,
-			child.exitCode !== undefined ? `exit ${child.exitCode}` : undefined,
+			child.exitUnconfirmed ? "exit unconfirmed" : child.exitCode !== undefined ? `exit ${child.exitCode}` : undefined,
 			child.detachedReason ? `detached: ${child.detachedReason}` : undefined,
 			child.acceptance ? `acceptance: ${child.acceptance.status}` : undefined,
 			child.error ? `error: ${child.error}` : undefined,
@@ -221,7 +222,8 @@ function formatRememberedForegroundStatus(run: ForegroundResumeRun): string {
 	if (run.children.length === 1) lines.push(`Transcript: subagent({ action: "status", id: "${run.runId}", view: "transcript" })`);
 	else lines.push(`Transcript: subagent({ action: "status", id: "${run.runId}", index: 0, view: "transcript" })`);
 	const detached = run.children.some((child) => child.status === "detached");
-	const resumable = run.children.find((child) => hasExistingSessionFile(child.sessionFile));
+	const unconfirmed = new Set(run.children.filter((child) => hasUnconfirmedForegroundExit(state, child)));
+	const resumable = run.children.find((child) => !unconfirmed.has(child) && hasExistingSessionFile(child.sessionFile));
 	if (detached) {
 		lines.push(`Recovery: reply to the supervisor request first, then wait with bg_wait({ id: "${run.runId}" }); do not resume or launch a replacement while any child remains detached.`);
 	} else if (resumable) {
@@ -229,7 +231,9 @@ function formatRememberedForegroundStatus(run: ForegroundResumeRun): string {
 			? `Revive: subagent({ action: "resume", id: "${run.runId}", message: "..." })`
 			: `Revive child: subagent({ action: "resume", id: "${run.runId}", index: ${resumable.index}, message: "..." })`);
 	} else {
-		lines.push("Resume: unavailable; no child session file was persisted.");
+		lines.push(unconfirmed.size > 0
+			? "Resume: unavailable; child exit is unconfirmed."
+			: "Resume: unavailable; no child session file was persisted.");
 	}
 	return lines.join("\n");
 }
@@ -413,7 +417,7 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 				if (run) {
 					try {
 						return {
-							content: [{ type: "text", text: params.view === "transcript" ? formatRememberedForegroundTranscript(run, { index: params.index, lines: params.lines }) : formatRememberedForegroundStatus(run) }],
+							content: [{ type: "text", text: params.view === "transcript" ? formatRememberedForegroundTranscript(run, { index: params.index, lines: params.lines }) : formatRememberedForegroundStatus(run, deps.state!) }],
 							details: { mode: "single", results: [] },
 						};
 					} catch (error) {

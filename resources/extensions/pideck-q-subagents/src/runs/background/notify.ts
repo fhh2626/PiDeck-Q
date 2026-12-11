@@ -20,6 +20,7 @@ import { safeTerminalText } from "../../shared/display-text.ts";
 import { resolveSubagentResultStatus } from "../../intercom/result-intercom.ts";
 import { isUnexplainedProcessSignal } from "../shared/process-signal.ts";
 import type { ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
+import { deferForegroundCompletion } from "../foreground/deferred-completion.ts";
 
 export interface SubagentNotifyChildOutput {
 	workflowKey?: string;
@@ -698,7 +699,13 @@ export default function registerSubagentNotify(
 		void deliver(data as CompletionNotification);
 	});
 	const unsubscribeForeground = pi.events.on(SUBAGENT_FOREGROUND_COMPLETE_EVENT, (data) => {
-		void deliver(data as CompletionNotification);
+		const result = data as CompletionNotification;
+		void deliver(result).then((accepted) => {
+			if (accepted || result.source !== "foreground" || !result.sessionId) return;
+			deferForegroundCompletion(result.sessionId, result.id ?? buildCompletionKey(result, "notify"), {
+				customType: "subagent-notify", content: formatSingleCompletion(buildCompletionDetails(result)), display: true,
+			});
+		}).catch(() => traceNotification("foreground_defer_failed", result));
 	});
 
 	return {

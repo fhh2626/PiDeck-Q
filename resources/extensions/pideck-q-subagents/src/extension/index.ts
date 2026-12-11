@@ -73,6 +73,7 @@ import { formatWorkflowPreflightSummary, normalizeWorkflowPreflight } from "../w
 import { finalizeToolResult } from "./tool-result.ts";
 import { collectGoalContinuationNotices } from "../missions/goal-driver.ts";
 import { restoreForegroundRunHistory } from "../runs/foreground/foreground-history.ts";
+import { watchDeferredForegroundCompletions } from "../runs/foreground/deferred-completion.ts";
 import { resolveMissionStoreLocation } from "../missions/store.ts";
 import { listRetainedChildren } from "../runs/background/retained-children.ts";
 import { type Details, type MainWindowRendererConfig, type SubagentState, DIRS, DEFAULT_ARTIFACT_CONFIG, SLASH_RESULT_TYPE, SLASH_TEXT_RESULT_TYPE, SUBAGENT_ASYNC_COMPLETE_EVENT, SUBAGENT_ASYNC_STARTED_EVENT, SUBAGENT_PROCESS_TERMINAL_EVENT, SUBAGENT_CONTROL_EVENT, SUBAGENT_STEERING_NOTICE_EVENT, WIDGET_KEY, resolveMaxSubagentSpawnsPerSession } from "../shared/types.ts";
@@ -909,7 +910,9 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		);
 	};
 
+	let stopDeferredCompletionWatcher: (() => void) | undefined;
 	const resetSessionState = (ctx: ExtensionContext, recovering: boolean, previousSessionFile?: string) => {
+		stopDeferredCompletionWatcher?.();
 		state.widgetsSuspended = false;
 		state.baseCwd = ctx.cwd;
 		goalTurnId = 0;
@@ -963,6 +966,9 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		logSlowPhase("reset-jobs", phaseStartedAt);
 		phaseStartedAt = Date.now();
 		restoreForegroundRunHistory(state, { resultsDir: DIRS.results });
+		const completionSessionId = state.currentSessionId;
+		stopDeferredCompletionWatcher = watchDeferredForegroundCompletions(pi, completionSessionId,
+			() => state.currentSessionId === completionSessionId && resolveCurrentSessionId(ctx.sessionManager) === completionSessionId);
 		logSlowPhase("foreground-history", phaseStartedAt);
 		phaseStartedAt = Date.now();
 		restoreActiveJobs(ctx);
@@ -1005,6 +1011,8 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 			clearTimeout(asyncRetentionTimer);
 			asyncRetentionAbort.abort();
 			stopResultWatcher();
+			stopDeferredCompletionWatcher?.();
+			stopDeferredCompletionWatcher = undefined;
 			resultDeliveryOwnership.clear();
 			completionNotifier.dispose();
 			mainWatchdog.dispose();

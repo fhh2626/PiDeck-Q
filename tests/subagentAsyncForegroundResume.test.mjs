@@ -129,17 +129,20 @@ test("lease and foreground control are fully cleaned up on completion, runSync f
 	setRunSyncBehavior(() => {
 		throw new Error("runSync exploded");
 	});
-	await assert.rejects(() => executor.executePublic("call-2", { action: "resume", id: RUN_D, message: "continue" }, abortSignal(), undefined, fixture.ctx), /runSync exploded/);
+	const executionFailure = await executor.executePublic("call-2", { action: "resume", id: RUN_D, message: "continue" }, abortSignal(), undefined, fixture.ctx);
+	assert.equal(executionFailure.isError, true);
+	assert.match(textOf(executionFailure), /runSync exploded/);
+	assert.match(textOf(executionFailure), /Recovery Brief/);
 	assert.equal(graph.inspectSessionLease(fixture.childSessionFile).state, "free", "failed resume must release the session lease");
 	assert.equal(fixture.state.foregroundControls.size, 0, "failed resume must not leave a controller behind");
 
 	// 3. Setup failures after lease acquisition (here: an invalid outputSchema) must
 	//    also release the lease and never register a controller.
 	resetDoubles();
-	await assert.rejects(
-		() => executor.executePublic("call-3", { action: "resume", id: RUN_D, message: "continue", outputSchema: 42 }, abortSignal(), undefined, fixture.ctx),
-		/outputSchema/i,
-	);
+	const setupFailure = await executor.executePublic("call-3", { action: "resume", id: RUN_D, message: "continue", outputSchema: 42 }, abortSignal(), undefined, fixture.ctx);
+	assert.equal(setupFailure.isError, true);
+	assert.match(textOf(setupFailure), /outputSchema/i);
+	assert.match(textOf(setupFailure), /Recovery Brief/);
 	assert.equal(graph.inspectSessionLease(fixture.childSessionFile).state, "free", "setup failure must release the session lease");
 	assert.equal(fixture.state.foregroundControls.size, 0, "setup failure must not register a controller");
 	assert.equal(runSyncCalls.length, 0, "setup failure must not reach runSync");
@@ -735,22 +738,13 @@ test("structured-output temp directory and session lease are cleaned up when run
 		throw new Error("simulated crash in runSync");
 	});
 
-	await assert.rejects(
-		() => executor.executePublic(
-			"call-crash-structured",
-			{
-				action: "resume",
-				id: RUN_A,
-				message: "continue",
-				outputSchema: { type: "object", properties: { ok: { type: "boolean" } } },
-				artifacts: false,
-			},
-			abortSignal(),
-			undefined,
-			fixture.ctx,
-		),
-		/simulated crash in runSync/,
-	);
+	const failure = await executor.executePublic("call-crash-structured", {
+		action: "resume", id: RUN_A, message: "continue",
+		outputSchema: { type: "object", properties: { ok: { type: "boolean" } } }, artifacts: false,
+	}, abortSignal(), undefined, fixture.ctx);
+	assert.equal(failure.isError, true);
+	assert.match(textOf(failure), /simulated crash in runSync/);
+	assert.match(textOf(failure), /Recovery Brief/);
 
 	assert.ok(tempDir, "tempDir must have been captured");
 	assert.equal(fs.existsSync(tempDir), false, "temp dir must be cleaned up on runSync exception");

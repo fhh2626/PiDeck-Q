@@ -13,7 +13,9 @@ import { isStorageCapacityError } from "../../shared/file-system-retry.ts";
 import { resolveEffectiveThinking, toModelInfo, type ModelInfo } from "../../shared/model-info.ts";
 import { beginForegroundChild, claimForegroundDispatch, currentSessionForegroundControls, finishForegroundChild, foregroundSchedulingSettled, settleForegroundSchedulingOwner, updateForegroundChild, withForegroundExecutionOwner } from "./foreground-control.ts";
 import { getLivePromptAudit, rewritePromptWithGuidance, updateLiveEffectivePrompt } from "./prompt-audit.ts";
-import { persistForegroundRunHistory, MAX_REMEMBERED_FOREGROUND_RUNS } from "./foreground-history.ts";
+import { hasUnconfirmedForegroundExit, persistForegroundRunHistory, MAX_REMEMBERED_FOREGROUND_RUNS } from "./foreground-history.ts";
+import { deferForegroundCompletion, publishWorkflowCompletion } from "./deferred-completion.ts";
+import { buildCompletionDetails, formatSingleCompletion, type CompletionNotification } from "../background/notify.ts";
 import { resolveExecutionAgentScope } from "../../agents/agent-scope.ts";
 import { handleManagementAction } from "../../agents/agent-management.ts";
 import { withDefaultAgent } from "../../agents/default-agent.ts";
@@ -58,10 +60,10 @@ import { assertJsonSchemaObject, cleanupStructuredOutputRuntime, createStructure
 import { compactForegroundDetails, getSingleResultOutput, readStatus, resolveChildCwd, sumResultsCost, sumResultsUsage, toAgentToolUsage } from "../../shared/utils.ts";
 import { createTaskMutationArbiter } from "../shared/llm-intent-arbiter.ts";
 import { createRecoveryBriefGenerator } from "../shared/recovery-brief-model.ts";
-import { formatRecoveryBriefBlock, type RecoveryBriefResumability } from "../shared/recovery-brief.ts";
+import { formatRecoveryBriefBlock, missingChildRecoveryBrief, type RecoveryBriefResumability } from "../shared/recovery-brief.ts";
 import { discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
 import { summarizeContextModes, type ContextMode, type ContextSummary } from "../shared/context-mode.ts";
-import { attachNestedChildrenToResultChildren, buildSubagentResultIntercomPayload, deliverSubagentResultIntercomEvent, formatSubagentResultReceipt, resolveSubagentResultStatus, stripDetailsOutputsForIntercomReceipt } from "../../intercom/result-intercom.ts";
+import { attachNestedChildrenToResultChildren, buildSubagentResultIntercomPayload, deliverSubagentResultIntercomEvent, resolveSubagentResultStatus } from "../../intercom/result-intercom.ts";
 import { applySteeringRecoveryAgentConfig, asyncReviveRequiresRecoveryDescriptor, buildRevivedAsyncTask, readAsyncRecoveryDescriptor, resolveAsyncResumeTarget, resolveAsyncRunLocation } from "../background/async-resume.ts";
 import { deliverInterruptRequest, readRevivalBriefs, requestAsyncSteer, type SteerDeliveryMode } from "../background/control-channel.ts";
 import { updateSteeringTarget, waitForSteeringAction } from "../background/steering.ts";
@@ -93,6 +95,7 @@ import { buildWorkflowReceipt, readWorkflowReceipt, workflowReceiptPath, resolve
 
 import { assertWorkflowLaneKey, normalizeWorkflowLaneMetadata } from "../shared/lane-metadata.ts";
 import { parseWorkflowChildSummary, workflowChildProgress, workflowChildSummary } from "../../workflows/workflow-child-summary.ts";
+import { appendWorkflowChildSummaries } from "../../workflows/terminal-child-summary.ts";
 import { createSubagentStatusPublisher, workflowChildToStatusChild } from "./subagent-status-publisher.ts";
 import { resolveWorkflowChatProgress, type WorkflowChatProgressProjection } from "../../workflows/chat-progress.ts";
 import { annotateWorkflowPreflightTrace, formatWorkflowPreflight, formatWorkflowPreflightWarnings, normalizeWorkflowPreflight, workflowPreflightWarnings } from "../../workflows/workflow-preflight.ts";
@@ -664,6 +667,7 @@ function rememberForegroundRun(state: SubagentState, input: { modelResponseAlias
 				})),
 				...foregroundChildActivityFromProgress(result.progress),
 				updatedAt,
+				...(result.exitUnconfirmed ? { exitUnconfirmed: true as const } : {}),
 				...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
 				...(result.error ? { error: result.error } : {}),
 				...(result.finalOutput ? { finalOutput: result.finalOutput } : {}),
@@ -746,6 +750,7 @@ function updateRememberedForegroundChild(state: SubagentState, input: { runId: s
 		status: terminalStatus,
 		...foregroundChildActivityFromProgress(input.result.progress),
 		updatedAt,
+		exitUnconfirmed: input.result.exitUnconfirmed,
 		...(input.result.exitCode !== undefined ? { exitCode: input.result.exitCode } : {}),
 		...(input.result.error ? { error: input.result.error } : {}),
 		...(input.result.finalOutput ? { finalOutput: input.result.finalOutput } : {}),
@@ -775,10 +780,8 @@ function updateRememberedForegroundChild(state: SubagentState, input: { runId: s
 		? `${input.result.error}${output ? `\n\nOutput:\n${output}` : ""}`
 		: output || input.result.error || "Detached child exited without final output.";
 	const brief = !success ? formatRecoveryBriefReceipt({ result: input.result, state, runId: input.runId }) : "";
-	// A detached callback may outlive its extension runtime. Stale sessions are
-	// intentionally dropped rather than routed through a replacement runtime.
-	if (input.notify === false || !input.sessionId || input.sessionId !== state.currentSessionId) return;
-	input.events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, {
+	if (input.notify === false || !input.sessionId) return;
+	const notice = {
 		id: `${input.runId}:${input.index}`,
 		runId: input.runId,
 		source: "foreground",
@@ -786,19 +789,23 @@ function updateRememberedForegroundChild(state: SubagentState, input: { runId: s
 		agent: input.result.agent,
 		success,
 		summary: brief ? `${summary}\n\n${brief}` : summary,
-		exitCode: input.result.exitCode,
+		...(!input.result.exitUnconfirmed ? { exitCode: input.result.exitCode } : {}),
 		state: terminalStatus === "completed" ? "complete" : terminalStatus,
 		...(input.result.interrupted !== undefined ? { interrupted: input.result.interrupted } : {}),
 		...(input.result.stopped !== undefined ? { stopped: input.result.stopped } : {}),
 		...(input.result.processSignal !== undefined ? { processSignal: input.result.processSignal } : {}),
 		...(input.result.timedOut !== undefined ? { timedOut: input.result.timedOut } : {}),
 		...(input.result.turnBudgetExceeded !== undefined ? { turnBudgetExceeded: input.result.turnBudgetExceeded } : {}),
-		...(input.result.stopped || input.result.interrupted ? { triggerTurn: false } : {}),
+		...(input.result.stopped || input.result.interrupted || input.result.timedOut || input.result.exitUnconfirmed ? { triggerTurn: false } : {}),
 		timestamp: updatedAt,
 		cwd: input.cwd,
 		sessionFile: input.result.sessionFile,
 		sessionId: input.sessionId,
 		taskIndex: input.index,
+	} satisfies CompletionNotification;
+	if (input.sessionId === state.currentSessionId) input.events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, notice);
+	else deferForegroundCompletion(input.sessionId, notice.id, {
+		customType: "subagent-notify", content: formatSingleCompletion(buildCompletionDetails(notice)), display: true,
 	});
 }
 
@@ -818,6 +825,7 @@ function resolveForegroundResumeTarget(params: SubagentParamsLike, state: Subage
 	if (!Number.isInteger(index)) throw new Error(`Foreground run '${run.runId}' index must be an integer.`);
 	if (index < 0 || index >= run.children.length) throw new Error(`Foreground run '${run.runId}' has ${run.children.length} children. Index ${index} is out of range.`);
 	const child = run.children[index]!;
+	if (hasUnconfirmedForegroundExit(state, child)) throw new Error(`Foreground run '${run.runId}' child ${index} cannot be resumed while its exit is unconfirmed.`);
 	if (!child.sessionFile) throw new Error(`Foreground run '${run.runId}' child ${index} does not have a persisted session file to resume from.`);
 	if (path.extname(child.sessionFile) !== ".jsonl") throw new Error(`Foreground run '${run.runId}' child ${index} session file must be a .jsonl file: ${child.sessionFile}`);
 	const sessionFile = path.resolve(child.sessionFile);
@@ -1777,7 +1785,7 @@ async function resumeForegroundRun(options: {
 			finalizeTerminalRecord(r);
 		}
 
-		const isError = r.exitCode !== 0 && !r.detached;
+		const isError = (r.exitCode !== 0 || Boolean(r.error)) && !r.detached;
 		const singleOutput = getSingleResultOutput(r);
 		const baseText = isError && r.error
 			? r.error
@@ -2018,7 +2026,9 @@ function formatRecoveryBriefReceipt(input: {
 			...(input.result.transcriptPath ? { transcriptPath: input.result.transcriptPath } : {}),
 			...(input.result.artifactPaths?.outputPath ? { outputPath: input.result.artifactPaths.outputPath } : {}),
 		},
-		resumability: probeRecoveryBriefResumability(input.state, input.runId),
+		resumability: input.result.exitUnconfirmed
+			? { state: "not-resumable", reason: "the child has not confirmed exit" }
+			: probeRecoveryBriefResumability(input.state, input.runId),
 	});
 }
 
@@ -2109,32 +2119,6 @@ async function emitForegroundResultIntercom(input: {
 	const delivered = await deliverSubagentResultIntercomEvent(input.pi.events, payload);
 	if (!delivered) return null;
 	return payload;
-}
-
-async function maybeBuildForegroundIntercomReceipt(input: {
-	pi: ExtensionAPI;
-	intercomBridge: IntercomBridgeState;
-	runId: string;
-	mode: SubagentRunMode;
-	details: Details;
-	nestedChildren?: NestedRunSummary[];
-	preserveDetailsOutputs?: boolean;
-}): Promise<{ text: string; details: Details } | null> {
-	const payload = await emitForegroundResultIntercom({
-		pi: input.pi,
-		intercomBridge: input.intercomBridge,
-		runId: input.runId,
-		mode: input.mode,
-		results: input.details.results,
-		...(typeof input.details.totalSteps === "number" ? { chainSteps: input.details.totalSteps } : {}),
-		...(input.nestedChildren?.length ? { nestedChildren: input.nestedChildren } : {}),
-		...(input.details.parallelHandoff ? { parallelHandoff: input.details.parallelHandoff } : {}),
-	});
-	if (!payload) return null;
-	return {
-		text: formatSubagentResultReceipt({ mode: input.mode, runId: input.runId, payload }),
-		details: input.preserveDetailsOutputs ? input.details : stripDetailsOutputsForIntercomReceipt(input.details),
-	};
 }
 
 function diagnosticContextFromDiscovery(
@@ -3548,22 +3532,17 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 	const suppressRoutineResultIntercom = shouldSuppressRoutineResultIntercom({ suppressRoutineResultIntercom: params.suppressRoutineResultIntercom, results: [r] });
 	if (!r.detached && !r.interrupted && !suppressRoutineResultIntercom) {
 		if (foregroundControl) updateForegroundNestedProjection(foregroundControl);
-		const intercomReceipt = await maybeBuildForegroundIntercomReceipt({
+		// An external acknowledgment is for that copy only. The attached parent
+		// still receives its normal tool result, including the recovery brief.
+		await emitForegroundResultIntercom({
 			pi: deps.pi,
 			intercomBridge: data.intercomBridge,
 			runId,
 			mode: "single",
-			details,
-			...(params.workflowParentRunId !== undefined ? { preserveDetailsOutputs: true } : {}),
+			results: details.results,
+			...(details.parallelHandoff ? { parallelHandoff: details.parallelHandoff } : {}),
 			...(foregroundControl?.nestedChildren?.length ? { nestedChildren: foregroundControl.nestedChildren } : {}),
 		});
-		if (intercomReceipt) {
-			return {
-				content: [{ type: "text", text: intercomReceipt.text }],
-				details: intercomReceipt.details,
-				...(r.exitCode !== 0 ? { isError: true } : {}),
-			};
-		}
 	}
 
 	const worktreeSuffix = worktreeHandoff?.suffix ? `\n\n${worktreeHandoff.suffix}` : "";
@@ -3589,7 +3568,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 		};
 	}
 
-	if (r.exitCode !== 0) {
+	if (r.exitCode !== 0 || r.error) {
 		const recoveryBrief = formatRecoveryBriefReceipt({ result: r, state: deps.state, runId });
 		return {
 			content: [{
@@ -3735,7 +3714,9 @@ function workflowChildResult(
 	const resolvedContexts = [...new Set(result.details.results.map((child) => child.context).filter((context): context is "fresh" | "fork" => context === "fresh" || context === "fork"))];
 	const runId = result.details.runId ?? result.details.asyncId;
 	let resumability: WorkflowScriptChildResult["resumability"];
-	if (!runId || !resumeState) {
+	if (result.details.results.some((child) => child.exitUnconfirmed)) {
+		resumability = { state: "not-resumable", reason: "the child has not confirmed exit" };
+	} else if (!runId || !resumeState) {
 		resumability = { state: "not-resumable", reason: runId ? "resumability was not inspected" : "child produced no run id" };
 	} else {
 		try {
@@ -3798,51 +3779,9 @@ function workflowOutputPathMappingSummary(children: WorkflowScriptChildResult[])
 	return mappings.length > 0 ? ` Output path mappings: ${mappings.join("; ")}.` : "";
 }
 
-/**
- * Render a workflow child's recovery brief with the same authoritative
- * references and resumability advice as a foreground receipt.
- */
-function workflowRecoveryBriefBlock(child: WorkflowScriptChildResult): string | undefined {
-	const brief = child.recoveryBrief;
-	if (!brief) return undefined;
-	const sessionFile = child.results?.find((result) => result.sessionFile)?.sessionFile;
-	const transcriptPath = child.results?.find((result) => result.transcriptPath)?.transcriptPath;
-	const outputPath = child.results?.find((result) => result.savedOutputPath)?.savedOutputPath
-		?? child.results?.find((result) => result.outputReference?.path)?.outputReference?.path
-		?? child.results?.find((result) => result.artifactPaths?.outputPath)?.artifactPaths?.outputPath;
-	return formatRecoveryBriefBlock(brief, {
-		references: {
-			...(child.runId ? { runId: child.runId } : {}),
-			...(sessionFile ? { sessionFile } : {}),
-			...(transcriptPath ? { transcriptPath } : {}),
-			...(outputPath ? { outputPath } : {}),
-		},
-		resumability: child.resumability ?? { state: "not-resumable", reason: "resumability was not inspected" },
-	});
-}
-
-/**
- * Append recovery briefs for failed workflow children to the aggregate text.
- *
- * `runs.run` rejects on failure, but `runs.all` resolves per-child failures and
- * a script may return only `child.output`; the host therefore cannot rely on
- * the script to surface the brief. Skip a brief whose body is already present
- * (for example when the script returned `child.error` or the child object).
- */
-function appendWorkflowRecoveryBriefs(text: string, children: WorkflowScriptChildResult[]): string {
-	const blocks: string[] = [];
-	for (const child of children) {
-		const brief = child.recoveryBrief;
-		if (!brief?.text || text.includes(brief.text)) continue;
-		const block = workflowRecoveryBriefBlock(child);
-		if (block) blocks.push(block);
-	}
-	return blocks.length > 0 ? `${text}\n\n${blocks.join("\n\n")}` : text;
-}
-
 /** Identify children whose cancellation has not yet been acknowledged. */
 function unconfirmedWorkflowChildKeys(partial: { trace: WorkflowScriptTraceEntry[]; children: WorkflowScriptChildResult[] }): string[] {
-	const settled = new Set(partial.children.map((child) => child.key));
+	const settled = new Set(partial.children.filter((child) => !child.results?.some((result) => result.exitUnconfirmed)).map((child) => child.key));
 	return [...new Set(partial.trace.filter((entry) => entry.operation === "run" && entry.state === "started" && !settled.has(entry.key)).map((entry) => entry.key))];
 }
 
@@ -4551,6 +4490,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			const workflowHostSteps = new Map<string, HostStepNode>();
 			let liveWorkflow: NonNullable<Details["workflow"]> = { trace: [], emits: [], console: [], ...(workflowResource ? { resource: workflowResource.provenance } : {}) };
 			const childProgress = new Map<string, ReturnType<typeof workflowChildProgress>>();
+			const lastChildActivity = new Map<string, string>();
 			// Public runs.run accepts one child per key; runs.all and sequential stages
 			// launch separate keyed children (legacy nested tasks/chain inputs are rejected).
 			// These launch-resolved paths identify each child before its first output;
@@ -4614,6 +4554,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				}
 			};
 			const foregroundScript = requestParams.workflowScript;
+			let childCompletionNotice = "";
 			return runForegroundWorkflowWithHandoff({
 				state: deps.state, events: deps.pi.events, runId: foregroundWorkflowRunId,
 				sessionId: foregroundSessionId, cwd: workflowCwd, signal,
@@ -4633,10 +4574,12 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				notify: (run, aborted) => {
 					const headline = `Foreground workflow ${run.runId} ${run.result?.isError ? "failed" : "completed"}. Inspect subagent({ action: "status", id: "${run.runId}" }) for the retained output.`;
 					const result = run.result;
-					const childStopped = result?.details.results.some((child) => child.stopped || child.interrupted);
+					const childStopped = result?.details.results.some((child) => child.stopped || child.interrupted || child.exitUnconfirmed);
 					const report = result && (result.isError || childStopped)
-						? result.content.map((part) => part.type === "text" ? part.text : "").filter(Boolean).join("\n\n") : "";
-					deps.pi.sendMessage?.({ customType: "subagent-workflow-complete", content: report ? `${headline}\n\n${report}` : headline, display: true }, { triggerTurn: !aborted && !childStopped });
+						? result.content.map((part) => part.type === "text" ? part.text : "").filter(Boolean).join("\n\n") : childCompletionNotice;
+					const timedOut = result?.details.workflow?.receipt?.terminalOutcome?.reason === "timeout";
+					publishWorkflowCompletion(deps.pi, deps.state.currentSessionId, foregroundSessionId, run.runId,
+						report ? `${headline}\n\n${report}` : headline, !aborted && !childStopped && !timedOut);
 				},
 				run: async (signal) => {
 					let reconcileLateExit: ((child: WorkflowScriptChildResult, partial: WorkflowScriptError["partial"]) => void) | undefined;
@@ -4723,6 +4666,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 									return execute(randomUUID(), childRequest, workflowSignal, (update) => {
 										const progress = update.details.progress?.[0];
 										if (!progress) return;
+										if (!workflowProgressClosed && (progress.toolCount || progress.tokens)) {
+											lastChildActivity.set(key, `Last recorded activity: ${progress.toolCount} tool call(s), ${progress.tokens} token(s).`);
+										}
 										if (onUpdate && !workflowProgressClosed) {
 											if (progress.status === "running") childProgress.set(key, workflowChildProgress(progress, childSessionFiles.get(key)));
 											else childProgress.delete(key);
@@ -4766,7 +4712,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						const finalPreflightTrace = annotateWorkflowPreflightTrace(workflow.trace, workflowPreflight);
 						// 终态也带已知路径：失败/停止的子代理可能没有任何 result 行，
 						// 而最终 summary 会写进 status.json 与回执，不能丢掉会话链接。
-						const workflowChildren = workflowChildSummary({ parentToolCallId: _id, workflowRunId: foregroundWorkflowRunId, workflowState: "completed", inventoryComplete: true, trace: workflow.trace, children: workflow.children, sessionFiles: childSessionFiles, runIds: workflowChildRunIds });
+						const workflowChildren = workflowChildSummary({ parentToolCallId: _id, workflowRunId: foregroundWorkflowRunId, workflowState: "completed", inventoryComplete: unconfirmedWorkflowChildKeys(workflow).length === 0, trace: workflow.trace, children: workflow.children, sessionFiles: childSessionFiles, runIds: workflowChildRunIds });
 						const receipt = terminalWorkflowReceipt(foregroundWorkflowRunId, "complete", workflow.children, workflowChildren, undefined, [...workflowHostSteps.values()], workflowResource?.provenance);
 						const traceLines = finalPreflightTrace.map((entry) => `- ${entry.operation} ${entry.key}: ${entry.state}${entry.runId ? ` (${entry.runId})` : ""}${entry.durationMs !== undefined ? ` in ${entry.durationMs}ms` : ""}${entry.warning ? ` — ${entry.warning}` : ""}${entry.error ? ` — ${entry.error}` : ""}`);
 						const sections = [
@@ -4780,7 +4726,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						if (finalPreflightWarnings.length > 0) sections.push(formatWorkflowPreflightWarnings(finalPreflightWarnings));
 						const outputMappings = workflowOutputPathMappingSummary(workflow.children).trim();
 						if (outputMappings) sections.push(outputMappings);
-						const workflowText = appendWorkflowRecoveryBriefs(sections.join("\n\n"), workflow.children);
+						const workflowText = appendWorkflowChildSummaries(sections.join("\n\n"), workflow.children, [workflow.value, ...workflow.emits]);
+						if (workflowResponseYielded) childCompletionNotice = appendWorkflowChildSummaries("", workflow.children).trim();
 						const outputWarning = writeWorkflowAggregateOutput(workflowAggregateOutputPath, workflowText, producedChildOutputPaths);
 						const displayText = appendWorkflowOutputWarning(workflowText, outputWarning);
 						return attachWorkflowMission(withRunFanoutBudget({
@@ -4806,14 +4753,15 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 								const rows = unconfirmed.map((key) => {
 									const runId = workflowChildRunIds.get(key);
 									const sessionFile = childSessionFiles.get(key);
-									return `- ${key}: no exit receipt yet${runId ? ` (run ${runId})` : ""}${sessionFile ? `; session: ${sessionFile}` : ""}`;
+									const progress = lastChildActivity.get(key);
+									return `- ${key}: final state unknown; no exit receipt yet${runId ? ` (run ${runId})` : ""}${sessionFile ? `; session path: ${sessionFile}` : ""}. ${progress ?? "No execution progress was recorded by the workflow."}`;
 								});
 								sections.push(`Child exits unconfirmed:\n${rows.join("\n")}\nInspect their state before retrying.`);
 							}
 							if (finalPreflightWarnings.length > 0) sections.push(formatWorkflowPreflightWarnings(finalPreflightWarnings));
 							const outputMappings = workflowOutputPathMappingSummary(partial.children).trim();
 							if (outputMappings) sections.push(outputMappings);
-							const workflowText = appendWorkflowRecoveryBriefs(sections.join("\n\n"), partial.children);
+							const workflowText = appendWorkflowChildSummaries(sections.join("\n\n"), partial.children);
 							const outputWarning = writeWorkflowAggregateOutput(workflowAggregateOutputPath, workflowText, producedChildOutputPaths);
 							const displayText = appendWorkflowOutputWarning(workflowText, outputWarning);
 							const workflowChildren = workflowChildSummary({ parentToolCallId: _id, workflowRunId: foregroundWorkflowRunId, workflowState: "failed", inventoryComplete: unconfirmed.length === 0, trace: partial.trace, children: partial.children, sessionFiles: childSessionFiles, runIds: workflowChildRunIds });
@@ -4844,11 +4792,10 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 								run.result = { ...previous, content, details: { ...previous.details, ...refreshed.details } };
 								run.updatedAt = Date.now();
 							}
-							if (deps.state.currentSessionId === foregroundSessionId) {
-								const headline = `Child '${child.key}'${child.runId ? ` (${child.runId})` : ""} of workflow ${foregroundWorkflowRunId} has returned a result.`;
-								const text = appendWorkflowRecoveryBriefs([headline, child.error || child.output].filter(Boolean).join("\n\n"), [child]);
-								deps.pi.sendMessage?.({ customType: "subagent-workflow-complete", content: text, display: true }, { triggerTurn: false });
-							}
+							// An optional external Intercom ACK does not acknowledge delivery to this parent session.
+							const headline = `Child '${child.key}'${child.runId ? ` (${child.runId})` : ""} of workflow ${foregroundWorkflowRunId} has returned a result.`;
+							const text = appendWorkflowChildSummaries(headline, [child]);
+							publishWorkflowCompletion(deps.pi, deps.state.currentSessionId, foregroundSessionId, `${foregroundWorkflowRunId}:${child.key}`, text, false);
 						};
 						return retained;
 					} finally {
@@ -6084,8 +6031,24 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		let sessionId: string | undefined;
 		try { sessionId = resolveCurrentSessionId(ctx.sessionManager); }
 		catch { /* Diagnostic actions still report a missing session through their existing path. */ }
-		return withForegroundExecutionOwner(deps.state, sessionId, signal, (ownedSignal) =>
-			executeOwned(id, params, ownedSignal, onUpdate, ctx, preserveActiveSession, parentModelOverride));
+		return withForegroundExecutionOwner(deps.state, sessionId, signal, async (ownedSignal) => {
+			const isResume = params.action?.toLowerCase() === "resume";
+			let result: AgentToolResult<Details>;
+			try {
+				result = await executeOwned(id, params, ownedSignal, onUpdate, ctx, preserveActiveSession, parentModelOverride);
+			} catch (error) {
+				if (!isResume) throw error;
+				result = toExecutionErrorResult(params, error);
+			}
+			// A launch or resume can fail before it owns a result. Keep the
+			// original error and empty inventory rather than fabricating a child run.
+			if (params.workflowParentRunId || params.async === true || (!isResume && (params.action || result.details.mode !== "single"))
+				|| !result.isError || result.details.results.length) return result;
+			const firstText = result.content.find((part) => part.type === "text");
+			if (!firstText?.text) return result;
+			const brief = missingChildRecoveryBrief(firstText.text);
+			return { ...result, content: result.content.map((part) => part === firstText ? { ...firstText, text: `${firstText.text}\n\n${brief.text}` } : part) };
+		});
 	};
 
 	const executeWithSingleDispatchGuard = async (

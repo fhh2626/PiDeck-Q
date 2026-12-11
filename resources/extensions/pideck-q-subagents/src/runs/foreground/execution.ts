@@ -61,7 +61,7 @@ import { formatRunSupervisionSnapshot } from "../shared/run-supervision-snapshot
 import { evaluateCompletionMutationGuard, expectsImplementationMutation, hasMutationToolCapability, validateImplementationToolContract } from "../shared/completion-guard.ts";
 import { planCompletionEvidence } from "../shared/completion-evidence.ts";
 import { planAbortRecovery } from "../shared/abort-recovery.ts";
-import { applyRecoveryBrief, captureRecoveryBriefIdentity, foldRecoveryBriefUsage, recoveryBriefRequest, type RecoveryBriefRuntimeSnapshot } from "../shared/recovery-brief.ts";
+import { applyRecoveryBrief, captureRecoveryBriefIdentity, foldRecoveryBriefUsage, recordedRecoveryBrief, recoveryBriefRequest, type RecoveryBriefRuntimeSnapshot } from "../shared/recovery-brief.ts";
 import { planReadonlyModelContinuation, type LogicalRecoveryState } from "../shared/readonly-model-continuation.ts";
 import { getReadonlySessionEvidence, requestReadonlySessionEvidence, type SettledReadonlyEvidence } from "../shared/readonly-session-evidence.ts";
 import { getReadonlyChildModels } from "../shared/child-session.ts";
@@ -1380,6 +1380,14 @@ async function runSingleAttempt(
 			if (!closeError && promptError !== undefined) {
 				closeError = promptError instanceof Error ? promptError.message : String(promptError);
 			}
+			if (forced && !agentSettledReceived && !cleanTerminalAssistantStopReceived) {
+				result.exitUnconfirmed = true;
+				result.stopped = undefined;
+				result.interrupted = undefined;
+				interruptedByControl = false;
+				const unknown = "Child final state unknown: no terminal acknowledgment before forced teardown.";
+				result.error = closeError = closeError ? `${unknown}\n${closeError}` : unknown;
+			}
 			const forcedDrainAfterFinalSuccess = (forced || forcedTermination) && (cleanTerminalAssistantStopReceived || agentSettledReceived) && !closeError;
 			const forcedDrainAfterEmptyTerminal = forcedDrainAfterFinalSuccess && hasEmptyTerminalAssistantResponse(result.messages ?? []);
 			if (!closeError && (abortedBySignal || session?.shutDown) && !result.interrupted && !result.timedOut) {
@@ -1533,6 +1541,7 @@ async function runSingleAttempt(
 	}
 	if (progress.currentTool
 		&& isOrdinaryToolForMidToolExit(progress.currentTool)
+		&& !result.exitUnconfirmed
 		&& !abortedBySignal
 		&& !result.timedOut
 		&& !result.stopped
@@ -1726,15 +1735,17 @@ async function runSingleAttempt(
 		const finalText = result.finalOutput || result.error || "(no output)";
 		const progressSnapshot = snapshotProgress(progress);
 		const resultSnapshot = snapshotStreamResult(result, progressSnapshot);
-		options.onUpdate({
-			content: [{ type: "text", text: finalText }],
-			details: {
-				mode: "single",
-				results: [resultSnapshot],
-				progress: [progressSnapshot],
-				controlEvents: allControlEvents.length ? allControlEvents : undefined,
-			},
-		});
+		try {
+			options.onUpdate({
+				content: [{ type: "text", text: finalText }],
+				details: {
+					mode: "single",
+					results: [resultSnapshot],
+					progress: [progressSnapshot],
+					controlEvents: allControlEvents.length ? allControlEvents : undefined,
+				},
+			});
+		} catch { /* A progress observer cannot replace the authoritative terminal result. */ }
 	}
 	return result;
 }
@@ -2119,7 +2130,7 @@ async function runSyncCompletionInner(
 						compatibility: textOnly && resolved?.input?.includes("text") && (resolved.contextWindow ?? 0) >= required ? "compatible" as const : "unknown" as const,
 					};
 				}),
-				lifecycleAllowsContinuation: !attemptSucceeded && readonlyHandoffAllowed() && !result.stopped && !result.detached && !result.interrupted && !result.timedOut,
+				lifecycleAllowsContinuation: !attemptSucceeded && readonlyHandoffAllowed() && !result.exitUnconfirmed && !result.stopped && !result.detached && !result.interrupted && !result.timedOut,
 				effectsAllowContinuation: !result.structuredOutputFailed && !result.toolBudgetBlocked && !result.progress?.currentTool
 					&& !result.outputSaveError && (!result.effects?.fileMutation || result.effects.fileMutation.status === "not-applicable"),
 				budget: options.toolBudget ? "tool-budget-configured" : options.usageBudget ? "unknown" : "unconfigured",
@@ -2170,7 +2181,8 @@ async function runSyncCompletionInner(
 			// Preserve the legacy intercom handoff contract: once this logical run has
 			// been handed to a supervisor, terminating that attempt must not launch a
 			// model fallback. Explicit user detach retains fallback.
-			if (intercomDetached || result.timedOut || result.stopped || result.interrupted) break modelAttemptsLoop;
+			if (intercomDetached || options.signal?.aborted || options.interruptSignal?.aborted
+				|| result.exitUnconfirmed || result.timedOut || result.stopped || result.interrupted) break modelAttemptsLoop;
 			if (attemptSucceeded) break modelAttemptsLoop;
 
 			const retryableModelFailure = isRetryableModelFailureAttempt({ error: result.error, messages: result.messages, toolCount: result.progressSummary?.toolCount });
@@ -2246,7 +2258,9 @@ async function runSyncCompletionInner(
 		? extractChildWrittenOutput(result.messages, options.outputPath, options.cwd ?? runtimeCwd)
 		: undefined;
 	try {
-		if (result.interrupted && detachedReason === "user request") {
+		if (result.exitUnconfirmed) {
+			result.acceptance = buildSkippedAcceptanceLedger(effectiveAcceptance, { id: "stopped", message: "Acceptance was not evaluated because the child's exit is unconfirmed." });
+		} else if (result.interrupted && detachedReason === "user request") {
 			// Only an accepted user-detach receipt needs a non-rejecting terminal
 			// ledger. Attached and background execution retain their baseline
 			// acceptance behavior.
@@ -2330,12 +2344,10 @@ async function runSyncCompletionInner(
 				...recoveryRuntimeByResult.get(result),
 				...(firstRecoveryRuntime?.priorMessages ? { priorMessages: firstRecoveryRuntime.priorMessages } : {}),
 			},
-			...(options.recoveryBrief ? { generator: options.recoveryBrief } : {}),
+			// A detached or expired owner gets the local checkpoint, not a new request.
+			...(options.recoveryBrief && !detachedReason && (options.deadlineAt === undefined || Date.now() < options.deadlineAt) ? { generator: options.recoveryBrief } : {}),
 			// A configured usage budget means extra spend is not authorized.
 			...(options.usageBudget ? { usageBudgetConfigured: true } : {}),
-			// Routine detached completion stays quiet. An interrupted run must still
-			// report its checkpoint, even if the parent previously saw a detach receipt.
-			...(detachedReason && !result.interrupted && !result.stopped && !result.timedOut && !recoverySignal?.aborted ? { detached: true } : {}),
 			...(recoverySignal ? { signal: recoverySignal } : {}),
 		}));
 		// Fold the inference's measured spend exactly once. `turns` is untouched:
@@ -2372,6 +2384,10 @@ async function runSyncCompletion(
 			...options,
 			onOrcaProgressTabCreated: (tab) => { orcaProgressTab = tab; },
 		});
+		// Preflight returns bypass the attempt finalizer; they have no child activity.
+		if (!result.recoveryBrief && !result.detached && (result.exitCode !== 0 || result.error)) {
+			result.recoveryBrief = recordedRecoveryBrief({ ...result, task });
+		}
 		orcaProgressTab?.finish(result.stopped ? "stopped" : result.exitCode === 0 && !result.error ? "completed" : "failed", result.sessionFile);
 		return result;
 	} catch (error) {
@@ -2467,6 +2483,7 @@ export async function runSync(
 				? buildSkippedAcceptanceLedger(publishedReceipt.acceptance.effectiveAcceptance, { id: "completion-pipeline", message: failureMessage })
 				: undefined,
 		});
+		failedResult.recoveryBrief = recordedRecoveryBrief({ ...failedResult, task });
 		if (strictContract) attachContractProjections(failedResult);
 		try {
 			// Replace the provisional detach receipt metadata with the authoritative

@@ -1251,6 +1251,8 @@ export interface SingleResult {
 	exitCode: number;
 	processSignal?: string | null;
 	timeoutRecovery?: TimeoutRecoverySummary;
+	/** The cancellation grace elapsed without a terminal acknowledgment from the child. */
+	exitUnconfirmed?: boolean;
 	detached?: boolean;
 	detachedReason?: string;
 	interrupted?: boolean;
@@ -2041,6 +2043,8 @@ export interface ForegroundResumeChild {
 	window?: number;
 	windowPeak?: number;
 	toolCount?: number;
+	/** No terminal acknowledgment was recorded; this child cannot be resumed safely. */
+	exitUnconfirmed?: boolean;
 	exitCode?: number;
 	error?: string;
 	finalOutput?: string;

@@ -6,6 +6,7 @@ import { writePrivateAtomicJson } from "../../shared/atomic-json.ts";
 import { utf8Tail } from "../../shared/utf8.ts";
 import { validateAcceptanceInput } from "../shared/acceptance.ts";
 import { validateModelResponseAliases } from "../../shared/model-response-aliases.ts";
+import { canonicalSessionId } from "../shared/session-lease.ts";
 
 export const MAX_REMEMBERED_FOREGROUND_RUNS = 50;
 const HISTORY_VERSION = 1;
@@ -44,6 +45,7 @@ function compactChild(child: ForegroundResumeChild): ForegroundResumeChild {
 		...(child.turnCount !== undefined ? { turnCount: child.turnCount } : {}),
 		...(child.tokens !== undefined ? { tokens: child.tokens } : {}),
 		...(child.toolCount !== undefined ? { toolCount: child.toolCount } : {}),
+		...(child.exitUnconfirmed ? { exitUnconfirmed: true } : {}),
 		...(child.exitCode !== undefined ? { exitCode: child.exitCode } : {}),
 		...(child.error ? { error: child.error } : {}),
 		...(!outputPath && child.finalOutput ? { finalOutput: boundedTail(child.finalOutput) } : {}),
@@ -131,6 +133,22 @@ function isRestorableRun(value: unknown): value is ForegroundResumeRun {
 
 function sortAndBound(runs: ForegroundResumeRun[], limit: number): ForegroundResumeRun[] {
 	return [...runs].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, limit);
+}
+
+/** Earlier run IDs can refer to the same child transcript as an unconfirmed revival. */
+export function hasUnconfirmedForegroundExit(state: SubagentState, child: ForegroundResumeChild): boolean {
+	if (child.exitUnconfirmed) return true;
+	if (!child.sessionFile) return false;
+	const canonical = (file: string) => {
+		try { return canonicalSessionId(file); } catch { return undefined; }
+	};
+	const target = canonical(child.sessionFile);
+	for (const run of state.foregroundRuns?.values() ?? []) {
+		if (run.sessionId !== state.currentSessionId) continue;
+		if (run.children.some((other) => other.exitUnconfirmed && other.sessionFile
+			&& (other.sessionFile === child.sessionFile || (target && canonical(other.sessionFile) === target)))) return true;
+	}
+	return false;
 }
 
 export function persistForegroundRunHistory(state: SubagentState, options: { resultsDir?: string; limit?: number } = {}): void {

@@ -22,6 +22,7 @@ const { loadConfig, saveConfig } = await import("../resources/extensions/pideck-
 const { withWorktreeTransaction } = await import("../resources/extensions/pideck-q-subagents/src/runs/shared/worktree.ts");
 const { createSubagentExecutor } = await import("../resources/extensions/pideck-q-subagents/src/runs/foreground/subagent-executor.ts");
 const { interruptForegroundControls } = await import("../resources/extensions/pideck-q-subagents/src/runs/foreground/foreground-control.ts");
+const { deferForegroundCompletion } = await import("../resources/extensions/pideck-q-subagents/src/runs/foreground/deferred-completion.ts");
 
 /** Minimal host surface with the production extension's real session lifecycle callbacks. */
 function host(ctx) {
@@ -49,6 +50,47 @@ function host(ctx) {
 		async emit(name, event) { for (const handler of hooks.get(name) ?? []) await handler(event, ctx); },
 	};
 }
+
+test("a detached completion retries after both a failed live send and a failed replay", { timeout: 5_000 }, async (t) => {
+	const fixture = createFixture({}, "retry-detached-live-send");
+	Object.assign(fixture.ctx.sessionManager, { getEntries: () => [], getBranch: () => [] });
+	const owner = host(fixture.ctx);
+	const notices = [];
+	let attempts = 0;
+	owner.pi.sendMessage = (message, options) => {
+		if (message.customType !== "subagent-notify") return;
+		if (++attempts <= 2) throw new Error("simulated transient send failure");
+		notices.push({ message, options });
+	};
+	t.after(() => owner.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }));
+	await owner.emit("session_start", { type: "session_start", reason: "resume" });
+	owner.pi.events.emit("subagent:foreground-complete", {
+		id: "retry-child", runId: "retry-child", source: "foreground", agent: "worker", success: false,
+		summary: "DETACHED CHILD RECOVERY BRIEF", sessionId: fixture.parentSessionFile, triggerTurn: false,
+	});
+	for (let i = 0; i < 100 && !notices.length; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(notices.length, 1);
+	assert.equal(attempts, 3);
+	assert.match(notices[0].message.content, /DETACHED CHILD RECOVERY BRIEF/);
+	assert.equal(notices[0].options.triggerTurn, false);
+});
+
+test("a reopened parent receives a completion written after session startup", { timeout: 5_000 }, async (t) => {
+	const fixture = createFixture({}, "deferred-completion-while-active");
+	Object.assign(fixture.ctx.sessionManager, { getEntries: () => [], getBranch: () => [] });
+	const owner = host(fixture.ctx);
+	const notices = [];
+	owner.pi.sendMessage = (message, options) => notices.push({ message, options });
+	t.after(() => owner.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }));
+	await owner.emit("session_start", { type: "session_start", reason: "resume" });
+	deferForegroundCompletion(`${fixture.parentSessionFile}.other`, "other-child", { customType: "subagent-workflow-complete", content: "OTHER SESSION", display: true });
+	deferForegroundCompletion(fixture.parentSessionFile, "original-child", { customType: "subagent-workflow-complete", content: "ORIGINAL CHILD SUMMARY", display: true });
+	const own = () => notices.filter(({ message }) => message.customType === "subagent-workflow-complete");
+	for (let i = 0; i < 100 && !own().length; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.deepEqual(own().map(({ message, options }) => [message.content, options.triggerTurn]), [["ORIGINAL CHILD SUMMARY", false]]);
+	await owner.emit("session_start", { type: "session_start", reason: "resume" });
+	assert.equal(own().length, 1);
+});
 
 for (const transition of ["switch", "reload", "same-session"]) {
 	test(`pending direct worktree setup obeys parent ${transition} ownership`, { timeout: 15_000 }, async (t) => {

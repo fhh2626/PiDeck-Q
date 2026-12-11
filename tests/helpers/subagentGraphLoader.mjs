@@ -34,7 +34,7 @@ const DETACH_RECONCILE_TS = path.join("src", "runs", "foreground", "workflow-det
 
 let installed = false;
 
-export function installSubagentGraphLoader() {
+export function installSubagentGraphLoader({ realExecution = false } = {}) {
 	// Stubbing and fixture resolution must not both rewrite extension imports in one process.
 	claimExtensionModuleHook("subagent-graph-loader");
 	if (installed) return;
@@ -50,7 +50,7 @@ export function installSubagentGraphLoader() {
 				} catch {
 					absolute = "";
 				}
-				if (absolute.endsWith(EXECUTION_TS)) return { url: EXECUTION_DOUBLE_URL, shortCircuit: true };
+				if (!realExecution && absolute.endsWith(EXECUTION_TS)) return { url: EXECUTION_DOUBLE_URL, shortCircuit: true };
 				if (absolute.endsWith(DETACH_RECONCILE_TS)) return { url: DETACH_RECONCILE_DOUBLE_URL, shortCircuit: true };
 			}
 			if (parentURL.includes("pideck-q-subagents")) {
