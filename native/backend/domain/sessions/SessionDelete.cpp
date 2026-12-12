@@ -24,7 +24,7 @@ namespace {
 
 constexpr int kDirectoryEntryLimit = 10'000;
 constexpr int kIdentityEntryLimit = 10'000;
-constexpr qint64 kDeleteReadLimit = 64 * 1024 * 1024;
+constexpr qint64 kOwnershipLineLimit = 64 * 1024 * 1024;
 constexpr qint64 kTotalReadLimit = 256 * 1024 * 1024;
 
 const char *const kNestedArtifactDirs[] = {"outputs", "structured-output"};
@@ -150,38 +150,39 @@ bool isSubagentRunDirectoryName(const QString &name)
     return pattern.match(name).hasMatch();
 }
 
-QSet<QString> collectSessionRunIdentities(const QString &raw, bool *uncertain)
+/** One identity set per transcript, including records split across filesystem reads. */
+static QSet<QString> collectSessionRunIdentities(const SessionFs &fs, const QString &path,
+                                                 qint64 &bytesRead, bool &uncertain)
 {
     QSet<QString> ids;
-    for (const QString &rawLine : raw.split(QLatin1Char('\n'))) {
-        const QString line = rawLine.trimmed();
-        if (line.isEmpty()) continue;
-        const QJsonDocument document = QJsonDocument::fromJson(line.toUtf8());
+    const auto collectLine = [&](const QByteArray &line) {
+        if (QByteArrayView(line).trimmed().isEmpty()) return;
+        const QJsonDocument document = QJsonDocument::fromJson(line);
         // A damaged record can conceal ownership; absence of evidence is not proof
         // that another session does not own the candidate artifacts.
         if (!document.isObject())
             throw ChannelError(QStringLiteral("Unable to verify session artifact ownership"));
         const QJsonObject entry = document.object();
-        if (entry.value(QStringLiteral("type")).toString() != QLatin1String("message")) continue;
+        if (entry.value(QStringLiteral("type")).toString() != QLatin1String("message")) return;
         const QJsonValue messageValue = entry.value(QStringLiteral("message"));
         if (!isRecord(messageValue))
             throw ChannelError(QStringLiteral("Unable to verify session artifact ownership"));
         const QJsonObject message = messageValue.toObject();
         if (!message.value(QStringLiteral("role")).isString())
             throw ChannelError(QStringLiteral("Unable to verify session artifact ownership"));
-        if (message.value(QStringLiteral("role")).toString() != QLatin1String("toolResult")) continue;
+        if (message.value(QStringLiteral("role")).toString() != QLatin1String("toolResult")) return;
         if (!message.value(QStringLiteral("toolName")).isString())
             throw ChannelError(QStringLiteral("Unable to verify session artifact ownership"));
-        if (message.value(QStringLiteral("toolName")).toString() != QLatin1String("subagent")) continue;
+        if (message.value(QStringLiteral("toolName")).toString() != QLatin1String("subagent")) return;
         const QJsonValue detailsValue = message.value(QStringLiteral("details"));
         const QJsonObject details = detailsValue.toObject();
         // Pi can persist failed/aborted tool calls with an empty details object
         // as well as missing details. None proves ownership, so keep shared artifacts.
-        if (uncertain && message.value(QStringLiteral("isError")).toBool()
+        if (message.value(QStringLiteral("isError")).toBool()
             && (detailsValue.isUndefined() || detailsValue.isNull()
                 || (detailsValue.isObject() && details.isEmpty()))) {
-            *uncertain = true;
-            continue;
+            uncertain = true;
+            return;
         }
         if (!isRecord(detailsValue))
             throw ChannelError(QStringLiteral("Unable to verify session artifact ownership"));
@@ -224,7 +225,12 @@ QSet<QString> collectSessionRunIdentities(const QString &raw, bool *uncertain)
                 throw ChannelError(QStringLiteral("Session deletion identity entry limit exceeded"));
             }
         }
+    };
+    qint64 bytes = 0;
+    if (!fs.readOwnershipLines(path, kOwnershipLineLimit, kTotalReadLimit - bytesRead, &bytes, collectLine)) {
+        throw ChannelError(QStringLiteral("Unable to verify session artifact ownership"));
     }
+    bytesRead += bytes;
     return ids;
 }
 
@@ -287,21 +293,13 @@ Plan plan(const SessionFs &fs, const QString &inputFilePath, const QString &auth
     qint64 bytesRead = 0;
     bool uncertainOwnership = false;
     const auto identities = [&](const QString &path) {
-        QString raw;
-        QString error;
         // A missing primary file is an idempotent retry. Any other read failure
         // leaves ownership unproven, so it must never authorize deleting artifacts.
         if (path == filePath && !exists(path)) return QSet<QString>{};
         if (!fs.authorizeDeletionPath(path, {directory}, false)) {
             throw ChannelError(QStringLiteral("Unable to verify session artifact ownership"));
         }
-        qint64 bytes = 0;
-        const qint64 limit = qMin(kDeleteReadLimit, kTotalReadLimit - bytesRead);
-        if (!fs.readTextBounded(path, limit, &raw, &bytes, &error)) {
-            throw ChannelError(QStringLiteral("Unable to verify session artifact ownership"));
-        }
-        bytesRead += bytes;
-        return collectSessionRunIdentities(raw, &uncertainOwnership);
+        return collectSessionRunIdentities(fs, path, bytesRead, uncertainOwnership);
     };
 
     const auto withSiblingIdentities = [&](const QString &path) {

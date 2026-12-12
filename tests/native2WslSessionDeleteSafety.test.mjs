@@ -256,6 +256,47 @@ if (resolveBackendExecutable() && launcher) {
       assert.ok(existsSync(join(f.sessions, "peer.jsonl")));
     });
   }
+  for (const [bomTarget, blankLine] of [[true, false], [false, false], [false, true]]) {
+    test(`WSL ownership accepts a UTF-8 BOM in the ${bomTarget ? "target" : "peer"}${blankLine ? " with a blank first line" : ""} and preserves shared artifacts`, async (t) => {
+      const f = await fixture(t);
+      const file = join(f.sessions, "protected.jsonl");
+      const peer = join(f.sessions, "unrelated.jsonl");
+      const claim = (id) => JSON.stringify({ type: "message", message: {
+        role: "toolResult", toolName: "subagent", details: { mode: "single", runId: id },
+      } }) + "\n";
+      writeFileSync(file, (bomTarget ? "\uFEFF" : "") + readFileSync(file, "utf8") + claim("exclusive"));
+      const peerText = (bomTarget ? "" : "\uFEFF") + (blankLine ? " \t\r\n" : "") + readFileSync(peer, "utf8") + claim(runId);
+      writeFileSync(peer, peerText);
+      const dir = join(f.sessions, "subagent-artifacts");
+      mkdirSync(dir);
+      const shared = join(dir, `${runId}_output.txt`);
+      const exclusive = join(dir, "exclusive_output.txt");
+      writeFileSync(shared, "shared"); writeFileSync(exclusive, "owned");
+      const result = await f.invoke("sessions:catalog-delete", [f.id]);
+      assert.equal(result.payload.result, true, JSON.stringify(result.payload));
+      assert.equal(existsSync(file), false);
+      assert.equal(existsSync(exclusive), false);
+      assert.equal(readFileSync(shared, "utf8"), "shared");
+      assert.equal(readFileSync(peer, "utf8"), peerText);
+    });
+  }
+  test("WSL ownership rejects invalid UTF-8 after a BOM before moving any file", async (t) => {
+    const f = await fixture(t);
+    const peer = join(f.sessions, "unrelated.jsonl");
+    const bad = Buffer.concat([Buffer.from('\uFEFF{"type":"session","id":"'), Buffer.from([0xff]), Buffer.from('"}\n')]);
+    writeFileSync(peer, bad);
+    const dir = join(f.sessions, "subagent-artifacts");
+    mkdirSync(dir);
+    const shared = join(dir, `${runId}_output.txt`);
+    writeFileSync(shared, "keep");
+    const result = await f.invoke("sessions:catalog-delete", [f.id]);
+    assert.equal(result.payload.ok, false);
+    assert.match(result.payload.error.message, /artifact ownership/);
+    assert.ok(existsSync(join(f.sessions, "protected.jsonl")));
+    assert.equal(readFileSync(shared, "utf8"), "keep");
+    assert.deepEqual(readFileSync(peer), bad);
+    assert.equal(f.commands().some(isStorageMutation), false);
+  });
   test("failed peer companion listing cannot authorize deleting shared artifacts", async (t) => {
     const f = await fixture(t);
     writeFileSync(join(f.sessions, "peer.jsonl"), JSON.stringify({ type: "session", id: "peer" }) + "\n");

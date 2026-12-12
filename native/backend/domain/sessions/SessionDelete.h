@@ -34,9 +34,6 @@ bool isSessionEditBackupName(const QString &sessionFileName, const QString &cand
 /** True when the directory name is a subagent run identity (UUID). */
 bool isSubagentRunDirectoryName(const QString &name);
 
-/** Identities extracted from persisted subagent tool results. */
-QSet<QString> collectSessionRunIdentities(const QString &raw, bool *uncertain = nullptr);
-
 struct Plan {
     scopedmutation::Root nativeRoot;
     QString sessionFile;

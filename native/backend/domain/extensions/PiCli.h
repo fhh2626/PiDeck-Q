@@ -73,6 +73,8 @@ struct CommandOptions {
      * default runner ceiling would truncate into a bogus "failed" read.
      */
     qint64 maxOutputBytes = 0;
+    /** Preserve the UTF-8 file signature when stdout carries byte-counted file contents. */
+    bool preserveInitialBom = false;
 };
 
 /**

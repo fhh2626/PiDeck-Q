@@ -6,6 +6,7 @@
 #include "../process/ChildEnvironment.h"
 #include "../wsl/WslExec.h"
 
+#include <QBuffer>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -60,7 +61,7 @@ struct CommandResult {
  * the batch falls back to per-file reads instead of trusting a cut record.
  */
 sessioncmd::Result runWslCapture(const SessionFs::Config &config, const QStringList &arguments,
-                                 int timeoutMs, qint64 maxOutput)
+                                 int timeoutMs, qint64 maxOutput, bool preserveInitialBom = false)
 {
     sessioncmd::Result result;
     const QString program = wslExecutable(config.executable);
@@ -72,6 +73,7 @@ sessioncmd::Result runWslCapture(const SessionFs::Config &config, const QStringL
                                                   QStringLiteral("-u"), config.user}
         + arguments;
     picli::CommandOptions options;
+    options.preserveInitialBom = preserveInitialBom;
     if (maxOutput > 0) options.maxOutputBytes = maxOutput;
     const picli::Result outcome = picli::runCommand(program, fullArguments, timeoutMs, options);
     result.started = outcome.started;
@@ -278,25 +280,64 @@ bool SessionFs::listNamesChecked(const QString &directory, QStringList *names) c
     return !error;
 }
 
-bool SessionFs::readTextBounded(const QString &path, qint64 maxBytes, QString *content, qint64 *bytes, QString *error) const
+bool SessionFs::readOwnershipLines(const QString &path, qint64 maxLineBytes, qint64 maxBytes, qint64 *bytes,
+                                   const std::function<void(const QByteArray &)> &onLine) const
 {
-    if (!m_config.wsl) {
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly)) { if (error) *error = file.errorString(); return false; }
-        const QByteArray data = file.read(maxBytes + 1);
-        if (file.error() != QFileDevice::NoError || data.size() > maxBytes) return false;
-        *bytes = data.size();
-        *content = QString::fromUtf8(data);
-        return true;
+    QFile file(path);
+    QBuffer captured;
+    QIODevice *input = &file;
+    if (m_config.wsl) {
+        // WSL still uses a bounded command capture, never a partial prefix of a larger file.
+        const qint64 limit = qMin(maxBytes, kMaxCommandOutput);
+        const auto result = runWslCapture(m_config,
+            {QStringLiteral("head"), QStringLiteral("-c"), QString::number(limit + 1), QStringLiteral("--"), path},
+            kReadTimeoutMs, limit + 2, /*preserveInitialBom=*/true);
+        if (!result.ok() || !result.stdoutLosslessUtf8) return false;
+        captured.setData(result.stdoutText.toUtf8());
+        if (captured.size() > limit) return false;
+        input = &captured;
     }
-    const CommandResult result = runWsl(m_config,
-        {QStringLiteral("head"), QStringLiteral("-c"), QString::number(maxBytes + 1), QStringLiteral("--"), path},
-        kReadTimeoutMs, maxBytes + 2);
-    if (!result.ok) { if (error) *error = result.error; return false; }
-    *bytes = result.output.toUtf8().size();
-    if (*bytes > maxBytes) return false;
-    *content = result.output;
-    return true;
+    if (!input->open(QIODevice::ReadOnly)) return false;
+    const qint64 expected = input->size();
+    if (expected < 0 || expected > maxBytes) return false;
+
+    // Keep UTF-8 intact across reads. A large transcript must not require a full-file
+    // allocation or an unbounded allocation for a corrupt, unterminated record.
+    // A UTF-8 signature is not JSON, even when the first line is otherwise blank.
+    // Count it against both byte budgets, but only strip it at the start of the file.
+    *bytes = 0;
+    if (input->peek(3) == "\xef\xbb\xbf") {
+        if (input->skip(3) != 3) return false;
+        *bytes = 3;
+    }
+    qint64 lineBytes = *bytes;
+    QByteArray line;
+    QByteArray chunk(64 * 1024, Qt::Uninitialized);
+    while (*bytes < expected) {
+        const qint64 n = input->read(chunk.data(), qMin<qint64>(chunk.size(), expected - *bytes));
+        if (n <= 0) return false;
+        *bytes += n;
+        const QByteArrayView data(chunk.constData(), n);
+        qsizetype start = 0;
+        while (start < n) {
+            const qsizetype lf = data.indexOf('\n', start);
+            const auto part = data.sliced(start, (lf < 0 ? n : lf) - start);
+            // Blank lines need no storage, but leading whitespace still counts toward
+            // the byte limit once a record appears, independent of chunk boundaries.
+            lineBytes += part.size();
+            if (!line.isEmpty() || !part.trimmed().isEmpty()) {
+                if (lineBytes > maxLineBytes) return false;
+                line.append(part);
+            }
+            if (lf < 0) break;
+            onLine(line);
+            line.resize(0);
+            lineBytes = 0;
+            start = lf + 1;
+        }
+    }
+    if (!line.isEmpty()) onLine(line);
+    return input->size() == expected && file.error() == QFileDevice::NoError;
 }
 
 bool SessionFs::readText(const QString &path, QString *content, QString *error) const
