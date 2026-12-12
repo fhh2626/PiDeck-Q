@@ -64,9 +64,15 @@ function thinkingLabel(level: string): string {
 	return key ? t(key) : level;
 }
 
+/** A legacy subagent default may carry its provider in modelId alone. */
+function removedChoice(model: SubagentSettings["model"], removed: readonly ModelReference[]): boolean {
+	if (model?.provider) return isRemovedModel(model, removed);
+	return removed.some((item) => model?.modelId === `${item.provider}/${item.modelId}`);
+}
+
 /** Only clear confirmed deleted identities, preserving every other editable preference. */
 function clearRemovedModel(value: SubagentSettings, removedModels: readonly ModelReference[]): SubagentSettings {
-	return isRemovedModel(value.model, removedModels) ? { ...value, model: undefined } : value;
+	return removedChoice(value.model, removedModels) ? { ...value, model: undefined } : value;
 }
 
 /** Sanitize both the editable values and their saved baseline so invalidation alone stays clean. */
@@ -90,6 +96,7 @@ export function SubagentSettingsDialog(props: {
 	const modelListRevision = useAtomValue(modelListRevisionAtom);
 	const removedModels = useAtomValue(sharedRemovedModelReferencesAtom);
 	const [snapshot, setSnapshot] = useState<SubagentSettingsSnapshot | null>(null);
+	const [loadedProjectId, setLoadedProjectId] = useState<string>();
 	// 每个作用域各留一份草稿：切到另一个作用域再切回来，未保存的改动还在。
 	const [drafts, setDrafts] = useState<Record<SubagentSettingsScope, SubagentSettings>>({
 		global: emptyDraft(),
@@ -114,8 +121,14 @@ export function SubagentSettingsDialog(props: {
 		setDrafts((current) => ({ global: clear(current.global), project: clear(current.project) }));
 		setSnapshot((current) => current ? clearRemovedDefaults(current, removedModels) : current);
 	}, [removedModels]);
+	// 弹窗关闭时组件仍挂载，不能用上次打开或其他项目的草稿触发查询。
+	const needsModels = snapshot !== null && loadedProjectId === props.projectId
+		&& (modelPickerOpen || Boolean(draft.model?.modelId && !removedChoice(draft.model, removedModels)));
 	useEffect(() => {
-		if (!props.open) return;
+		if (!props.open || !needsModels) {
+			setModels([]);
+			return;
+		}
 		let active = true;
 		const isCurrent = () => active && modelScopeKey === modelConfigurationScopeKey(store.get(modelConfigurationScopeAtom));
 		setModels([]);
@@ -124,17 +137,18 @@ export function SubagentSettingsDialog(props: {
 			if (isCurrent()) setModels(next);
 		}).catch(() => { if (isCurrent()) setModels([]); });
 		return () => { active = false; };
-	}, [modelScopeKey, modelListRevision, props.open, props.projectId, store]);
+	}, [modelScopeKey, modelListRevision, needsModels, props.open, props.projectId, store]);
 
 	// 每次打开都重新读取：配置文件是唯一权威状态，不在渲染层做长期缓存。
 	useEffect(() => {
+		setSnapshot(null);
+		setModelPickerOpen(false);
 		if (!props.open) return;
 		loadGenerationRef.current += 1;
 		let cancelled = false;
 		const removalVersions = store.get(sharedModelRemovalVersionsAtom);
 		setLoading(true);
 		setError(null);
-		setSnapshot(null);
 		setScope("global");
 		void desktopApi.subagents
 			.getSettings(props.projectId)
@@ -144,6 +158,7 @@ export function SubagentSettingsDialog(props: {
 					...store.get(sharedRemovedModelReferencesAtom),
 					...getModelRemovalsSince(removalVersions, store.get(sharedModelRemovalVersionsAtom)),
 				]);
+				setLoadedProjectId(props.projectId);
 				setSnapshot(cleaned);
 				setDrafts({ global: cleaned.global, project: cleaned.project ?? emptyDraft() });
 			})
@@ -188,20 +203,8 @@ export function SubagentSettingsDialog(props: {
 	);
 
 	const handleToggleOwnModel = (checked: boolean) => {
-		setDraft((prev) => {
-			if (!checked) {
-				// 关闭时保留已选模型作为下次打开的默认值，但不写入配置（保存时按关闭处理）。
-				return { ...prev, useOwnModel: false };
-			}
-			// 首次开启且没有选择：预填当前列表第一个模型，避免「开着但没模型」无法保存。
-			if (prev.model?.modelId) return { ...prev, useOwnModel: true };
-			const first = models[0];
-			return {
-				...prev,
-				useOwnModel: true,
-				...(first ? { model: { provider: first.provider, modelId: first.id } } : {}),
-			};
-		});
+		// 保留手动选择，空选择不能因切换开关而自动变成列表第一项。
+		setDraft((prev) => ({ ...prev, useOwnModel: checked }));
 	};
 
 	const handlePickModel = (model: AvailableModel) => {
@@ -239,7 +242,7 @@ export function SubagentSettingsDialog(props: {
 		// 开关打开却没有模型：不写盘，切到出问题的作用域并提示（主进程同样会拒绝）。
 		const invalid = dirtyScopes.find(
 			(value) => drafts[value].useOwnModel
-				&& (!drafts[value].model?.modelId || isRemovedModel(drafts[value].model, currentRemovals)),
+				&& (!drafts[value].model?.modelId || removedChoice(drafts[value].model, currentRemovals)),
 		);
 		if (invalid) {
 			setScope(invalid);
@@ -253,7 +256,7 @@ export function SubagentSettingsDialog(props: {
 			for (const value of dirtyScopes) {
 				if (!isCurrentSave()) return;
 				const selected = drafts[value].useOwnModel ? drafts[value].model : undefined;
-				if (isRemovedModel(selected, [...(store.get(removedModelReferencesByScopeAtom)[scopeKey] ?? []), ...removedDuringSave()])) {
+				if (removedChoice(selected, [...(store.get(removedModelReferencesByScopeAtom)[scopeKey] ?? []), ...removedDuringSave()])) {
 					setScope(value);
 					setError(t("subagents.modelRequired"));
 					return;
@@ -261,7 +264,7 @@ export function SubagentSettingsDialog(props: {
 				const result = await desktopApi.subagents.saveSettings(value, props.projectId, drafts[value]);
 				if (!isCurrentSave()) return;
 				const invalidated = removedDuringSave();
-				if (isRemovedModel(selected, invalidated)) {
+				if (removedChoice(selected, invalidated)) {
 					setDrafts((current) => ({ ...current, [value]: clearRemovedModel(current[value], invalidated) }));
 					setError(t("subagents.modelRequired"));
 					return;
@@ -270,7 +273,7 @@ export function SubagentSettingsDialog(props: {
 					setError(t("config.saveFailed"));
 					return;
 				}
-				if (selected && !isRemovedModel(selected, store.get(removedModelReferencesByScopeAtom)[scopeKey] ?? [])) {
+				if (selected && !removedChoice(selected, store.get(removedModelReferencesByScopeAtom)[scopeKey] ?? [])) {
 					// Only retire pre-save entries for the successfully written choice; later deletions still win.
 					store.set(sharedRemovedModelReferencesAtom, (current) => {
 						const next = current.filter((model) => !previousRemovals.has(model)

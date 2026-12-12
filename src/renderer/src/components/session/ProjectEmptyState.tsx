@@ -53,6 +53,8 @@ export function ProjectEmptyState(props: {
   // 边界不信任远端结构（AGENTS 输入校验在边界、禁止 as 强转绕过类型错误）。
   const [models, setModels] = useState<AvailableModel[]>([]);
   const [modelChoice, setModelChoice] = useState("");
+  // 旧配置的 defaultModel 可能自带 provider 前缀。展示值可能经过拼接或回退，不能单靠它判断删除。
+  const [qualifiedDefault, setQualifiedDefault] = useState<string>();
   const [selectionCleared, setSelectionCleared] = useState(false);
   const [thinkingChoice, setThinkingChoice] = useState("");
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
@@ -63,23 +65,29 @@ export function ProjectEmptyState(props: {
   const [choiceScopeKey, setChoiceScopeKey] = useState<string>();
   const choiceRevisionRef = useRef({ model: 0, thinking: 0 });
   const removedModels = useAtomValue(removedModelReferencesAtom);
+  const choiceRemoved = removedModels.some(({ provider, modelId }) => {
+    const key = `${provider}/${modelId}`;
+    return modelChoice === key || qualifiedDefault === key;
+  });
   useEffect(() => {
-    if (!removedModels.some((model) => modelChoice === `${model.provider}/${model.modelId}`)) return;
+    if (!choiceRemoved) return;
     setModelChoice("");
+    setQualifiedDefault(undefined);
     setSelectionCleared(true);
-  }, [removedModels, modelChoice]);
-  // 模型列表独立拉取：配置页保存 models.json 后主进程广播 models:changed，空态常驻在
-  // 配置弹窗后面时也要重取，否则刚勾选的 xhigh/max 要等空态重挂载才会出现在选择器里。
+  }, [choiceRemoved]);
+  // 已选模型需要查询思考档位。默认模型被删除时，等用户打开选择器再查询。
+  const needsModels = modelPickerOpen || Boolean(modelChoice && choiceScopeKey === scopeKey && !choiceRemoved);
   useEffect(() => {
     let alive = true;
     setModels([]);
+    if (!needsModels) return;
     void desktopApi.projects.listModels(props.activeProject?.id).then((items) => {
       if (alive) setModels(items);
     }).catch(() => undefined);
     return () => {
       alive = false;
     };
-  }, [modelListRevision, props.activeProject?.id, scopeKey]);
+  }, [modelListRevision, needsModels, props.activeProject?.id, scopeKey]);
 
   useEffect(() => {
     let alive = true;
@@ -87,16 +95,22 @@ export function ProjectEmptyState(props: {
     const removalVersions = store.get(modelRemovalVersionsByScopeAtom)[scopeKey] ?? {};
     const isCurrent = () => alive && scopeKey === modelConfigurationScopeKey(store.get(modelConfigurationScopeAtom));
     setModelChoice("");
+    setQualifiedDefault(undefined);
     setSelectionCleared(false);
     setThinkingChoice("");
+    let sourceDefault: string | undefined;
     const apply = (model: string | undefined, thinking: string | undefined, explicitlyCleared = false) => {
       if (isCurrent()) {
         // A delete and re-add can both finish while this initial settings read is in flight.
         const removed = [...store.get(removedModelReferencesAtom),
           ...getModelRemovalsSince(removalVersions, store.get(modelRemovalVersionsByScopeAtom)[scopeKey] ?? {})];
-        const deleted = removed.some((ref) => model === `${ref.provider}/${ref.modelId}`);
+        const deleted = removed.some((ref) => {
+          const key = `${ref.provider}/${ref.modelId}`;
+          return model === key || sourceDefault === key;
+        });
         // Explicit choices made while loading take precedence over this older default snapshot.
         if (revision.model === choiceRevisionRef.current.model) {
+          setQualifiedDefault(deleted ? undefined : sourceDefault);
           setModelChoice(deleted ? "" : model ?? "");
           setSelectionCleared(explicitlyCleared || deleted);
           setChoiceScopeKey(scopeKey);
@@ -122,6 +136,7 @@ export function ProjectEmptyState(props: {
           typeof parsed.defaultThinkingLevel === "string"
             ? parsed.defaultThinkingLevel
             : undefined;
+        if (modelId?.includes("/") && (!provider || modelId.startsWith(`${provider}/`))) sourceDefault = modelId;
         if (provider && modelId) {
           // pi 配置同时给全 defaultProvider+defaultModel：直接用它，不再查 models.json。
           apply(`${provider}/${modelId}`, thinking);
@@ -223,6 +238,7 @@ export function ProjectEmptyState(props: {
       showNotice(t("app.modelSelectionRequired"), 4000);
       return;
     }
+    setQualifiedDefault(undefined);
     setModelChoice(value);
     choiceRevisionRef.current.model += 1;
     setChoiceScopeKey(scopeKey);

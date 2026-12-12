@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,7 +15,7 @@ const childLaunch = await load("runs/shared/child-launch.ts");
 const mcpAllowlist = await load("runs/shared/mcp-direct-tool-allowlist.ts");
 
 /** Discovers builtins in an isolated agent dir so user agents/overrides cannot leak into the result. */
-function discoverBuiltins(t) {
+function discoverBuiltins(t, user, project) {
 	const dir = mkdtempSync(join(tmpdir(), "pideck-builtin-agents-"));
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	t.after(() => {
@@ -28,10 +28,33 @@ function discoverBuiltins(t) {
 	const projectDir = join(dir, "project");
 	mkdirSync(agentDir, { recursive: true });
 	mkdirSync(projectDir, { recursive: true });
+	if (user) writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ subagents: user }));
+	if (project) {
+		mkdirSync(join(projectDir, ".pi"));
+		writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ subagents: project }));
+	}
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	agentsModule.clearAgentDiscoveryCache?.();
-	return agentsModule.discoverAgents(projectDir, "user").agents.filter((agent) => agent.source === "builtin");
+	return agentsModule.discoverAgents(projectDir, project ? "both" : "user").agents.filter((agent) => agent.source === "builtin");
 }
+
+for (const scope of ["user", "project"]) {
+	test(`cleared ${scope} subagent default leaves no model or stale thinking override`, (t) => {
+		const cleared = { defaultModel: "", defaultProvider: "", defaultThinking: "high" };
+		const agents = scope === "user" ? discoverBuiltins(t, cleared)
+			: discoverBuiltins(t, { defaultModel: "other", defaultProvider: "global", defaultThinking: "low" }, cleared);
+		assert.equal(agents.length, 2);
+		for (const agent of agents) {
+			assert.equal(agent.model, undefined);
+			assert.equal(agent.modelProvider, undefined);
+			assert.equal(agent.thinking, undefined);
+		}
+	});
+}
+
+test("a malformed subagent default still fails validation", (t) => {
+	assert.throws(() => discoverBuiltins(t, { defaultModel: 1, defaultProvider: "" }), /invalid 'defaultModel'/);
+});
 
 test("only readonly and writable are bundled, and both copy the parent's tools", (t) => {
 	const builtins = discoverBuiltins(t);

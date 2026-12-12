@@ -76,6 +76,15 @@ export type VisionBridgePollInput = {
 	windowMs?: number;
 };
 
+/** 无需读取模型和视觉桥配置即可排除的消息，沿用轮询本身的时间窗。 */
+export function isVisionPollCandidate(input: Omit<VisionBridgePollInput, "visionBridge">): boolean {
+	if (!input.hasImages || input.hasInlineBlocks) return false;
+	if (!Number.isFinite(input.sentAt) || !Number.isFinite(input.now)) return false;
+	const ageMs = input.now - input.sentAt;
+	const windowMs = input.windowMs ?? VISION_BRIDGE_POLL_WINDOW_MS;
+	return Number.isFinite(ageMs) && ageMs <= windowMs && ageMs >= -windowMs;
+}
+
 /**
  * 这条用户消息是否应轮询视觉桥事件文件。
  *
@@ -91,15 +100,7 @@ export type VisionBridgePollInput = {
  * - 正文已有标记块 / 没有图片。
  */
 export function shouldPollVisionBridge(input: VisionBridgePollInput): boolean {
-	if (!input.hasImages || input.hasInlineBlocks) return false;
-	if (!isVisionBridgeConfigured(input.visionBridge)) return false;
-	if (!Number.isFinite(input.sentAt) || !Number.isFinite(input.now)) return false;
-
-	const ageMs = input.now - input.sentAt;
-	const windowMs = input.windowMs ?? VISION_BRIDGE_POLL_WINDOW_MS;
-	// 负值过大说明时间戳口径不同（秒/零值），同样视为历史消息不轮询。
-	if (!Number.isFinite(ageMs) || ageMs > windowMs || ageMs < -windowMs) return false;
-	return true;
+	return isVisionPollCandidate(input) && isVisionBridgeConfigured(input.visionBridge);
 }
 
 /**

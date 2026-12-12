@@ -1144,8 +1144,11 @@ function readSubagentSettings(filePath: string | null): SubagentSettings {
 			throw new Error(`Subagent settings in '${filePath}' have invalid 'disableThinking'; expected a boolean.`);
 		}
 	}
-	let defaultModel: string | undefined;
-	if ("defaultModel" in subagentsObject) {
+	// PiDeck writes an explicit empty pair on deletion. Preserve the empty model
+	// as a scope override so a cleared project does not inherit a different default.
+	const clearedModel = subagentsObject.defaultModel === "" && (subagentsObject.defaultProvider === "" || subagentsObject.defaultProvider === undefined);
+	let defaultModel: string | undefined = clearedModel ? "" : undefined;
+	if (!clearedModel && "defaultModel" in subagentsObject) {
 		if (typeof subagentsObject.defaultModel === "string" && subagentsObject.defaultModel.trim()) {
 			defaultModel = subagentsObject.defaultModel.trim();
 		} else {
@@ -1153,7 +1156,7 @@ function readSubagentSettings(filePath: string | null): SubagentSettings {
 		}
 	}
 	let defaultProvider: string | undefined;
-	if ("defaultProvider" in subagentsObject) {
+	if (!clearedModel && "defaultProvider" in subagentsObject) {
 		if (typeof subagentsObject.defaultProvider === "string" && subagentsObject.defaultProvider.trim()) {
 			defaultProvider = subagentsObject.defaultProvider.trim();
 		} else {
@@ -1261,6 +1264,7 @@ function resolveSubagentDefaultProvider(
 	projectSettings: SubagentSettings,
 	projectSettingsPath: string | null,
 ): string | undefined {
+	if (projectSettingsPath && projectSettings.defaultModel === "") return undefined;
 	if (projectSettingsPath && projectSettings.defaultProvider !== undefined) return projectSettings.defaultProvider;
 	return userSettings.defaultProvider;
 }
@@ -1273,9 +1277,10 @@ function resolveSubagentDefaultModel(
 	defaultProvider: string | undefined,
 ): AgentModelSourceInfo | undefined {
 	if (projectSettingsPath && projectSettings.defaultModel !== undefined) {
+		if (!projectSettings.defaultModel) return undefined;
 		return { type: "subagents.defaultModel", scope: "project", path: projectSettingsPath, model: projectSettings.defaultModel, ...(defaultProvider ? { defaultProvider } : {}) };
 	}
-	return userSettings.defaultModel !== undefined
+	return userSettings.defaultModel
 		? { type: "subagents.defaultModel", scope: "user", path: userSettingsPath, model: userSettings.defaultModel, ...(defaultProvider ? { defaultProvider } : {}) }
 		: undefined;
 }
@@ -1311,8 +1316,9 @@ function resolveSubagentDefaultThinking(
 	projectSettings: SubagentSettings,
 	projectSettingsPath: string | null,
 ): string | undefined {
+	if (projectSettingsPath && projectSettings.defaultModel === "") return undefined;
 	if (projectSettingsPath && projectSettings.defaultThinking !== undefined) return projectSettings.defaultThinking;
-	return userSettings.defaultThinking;
+	return userSettings.defaultModel === "" ? undefined : userSettings.defaultThinking;
 }
 
 function applySubagentDefaultThinking(agents: AgentConfig[], defaultThinking: string | undefined): AgentConfig[] {
