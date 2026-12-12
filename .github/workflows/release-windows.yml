@@ -1,6 +1,9 @@
 name: Release Windows ZIP
 
 on:
+  push:
+    branches: [main]
+    paths: [package.json]
   workflow_dispatch:
     inputs:
       publish:
@@ -28,10 +31,28 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-windows
+  group: release-windows-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: false
 
 jobs:
+  changes:
+    if: github.event_name == 'push' && !github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.compare.outputs.build }}
+      notes: ${{ steps.compare.outputs.notes }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Compare the versions across the entire push and preview the changes
+        id: compare
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: node scripts/check-windows-release.mjs
+
   drafts:
     if: ${{ !inputs.publish && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
@@ -54,9 +75,15 @@ jobs:
           printf 'tags=%s\n' "$tags" >> "$GITHUB_OUTPUT"
 
   windows:
-    needs: drafts
-    # native2 can build a preview without looking up unpublished versions.
-    if: ${{ !cancelled() && !inputs.publish && (needs.drafts.result == 'success' || (github.ref != 'refs/heads/main' && needs.drafts.result == 'skipped')) }}
+    needs: [changes, drafts]
+    # A manual native2 preview needs neither a version increase nor access to drafts.
+    if: >-
+      !cancelled() && !inputs.publish &&
+      (github.event_name == 'workflow_dispatch' || needs.changes.outputs.build == 'true') &&
+      ((github.ref == 'refs/heads/main' && needs.drafts.result == 'success') ||
+       (github.ref == 'refs/heads/native2' && github.event_name == 'workflow_dispatch'))
+    outputs:
+      sha256: ${{ steps.zip.outputs.sha256 }}
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -88,7 +115,9 @@ jobs:
           # Draft releases may not have a Git tag yet. Reserve their names too.
           if ($env:DRAFT_TAGS) { $tagNames += @(ConvertFrom-Json -InputObject $env:DRAFT_TAGS) }
           # Write stdin even for a repository with no tags or releases.
-          (($tagNames -join "`n") + "`n") | node scripts/plan-windows-release.mjs
+          $options = @()
+          if ($env:GITHUB_EVENT_NAME -eq 'push') { $options += '--exact' }
+          (($tagNames -join "`n") + "`n") | node scripts/plan-windows-release.mjs @options
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Add 7-Zip to PATH for the Qt SDK and archive steps
         shell: pwsh
@@ -108,6 +137,7 @@ jobs:
           PIDECK_RELEASE_VERSION: ${{ steps.plan.outputs.version }}
         run: npm run pack
       - name: Compress and test the ZIP
+        id: zip
         shell: pwsh
         env:
           ZIP_NAME: ${{ steps.plan.outputs.filename }}
@@ -123,6 +153,7 @@ jobs:
           7z t $zip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha256=$sha256"
           @("### Windows preview", "- Run ID: $env:GITHUB_RUN_ID", "- Commit: $env:GITHUB_SHA", "- ZIP: $env:ZIP_NAME", "- SHA-256: $sha256") |
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - name: Save the ZIP for download and publishing
@@ -134,7 +165,17 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: inputs.publish
+    needs: [changes, windows]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && needs.changes.result == 'success' && needs.windows.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish))
+    environment: windows-release
+    concurrency: windows-release-publish
+    env:
+      PREVIEW_RUN_ID: ${{ github.event_name == 'push' && github.run_id || inputs.preview_run_id }}
+      ZIP_SHA256: ${{ needs.windows.outputs.sha256 || inputs.zip_sha256 }}
+      RELEASE_NOTES: ${{ needs.changes.outputs.notes || inputs.release_notes }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -151,29 +192,24 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-      - name: Validate the preview run
+      - name: Validate the separately dispatched preview run
+        if: github.event_name == 'workflow_dispatch'
         id: preview
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PREVIEW_RUN_ID: ${{ inputs.preview_run_id }}
-          ZIP_SHA256: ${{ inputs.zip_sha256 }}
-          RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
           artifact=$(node scripts/publish-windows-release.mjs plan)
           printf 'artifact=%s\n' "$artifact" >> "$GITHUB_OUTPUT"
       - name: Download that preview ZIP without rebuilding
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: ${{ steps.preview.outputs.artifact }}
+          name: ${{ github.event_name == 'push' && format('windows-release-zip-{0}', github.run_attempt) || steps.preview.outputs.artifact }}
           path: release-asset
-          run-id: ${{ inputs.preview_run_id }}
+          run-id: ${{ env.PREVIEW_RUN_ID }}
           github-token: ${{ github.token }}
       - name: Promote the smoke-tested ZIP
         env:
           GH_TOKEN: ${{ github.token }}
-          PREVIEW_RUN_ID: ${{ inputs.preview_run_id }}
-          ZIP_SHA256: ${{ inputs.zip_sha256 }}
           PRERELEASE: ${{ inputs.prerelease }}
-          RELEASE_NOTES: ${{ inputs.release_notes }}
         run: node scripts/publish-windows-release.mjs publish

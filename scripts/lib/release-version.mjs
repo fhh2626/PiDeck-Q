@@ -2,6 +2,17 @@ const CORE_VERSION = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/;
 const NATIVE_VERSION = /^\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?$/;
 const REBUILD_NUMBER = /^[1-9]\d*$/;
 
+/** Dependency-only edits and rollbacks must not start a stable release. */
+export function isReleaseIncrease(before, after) {
+	if (![before, after].every((value) => typeof value === "string" && CORE_VERSION.test(value))) {
+		throw new Error("Expected stable X.Y.Z versions on both sides of the push.");
+	}
+	const previous = before.split(".").map(BigInt);
+	const current = after.split(".").map(BigInt);
+	const index = current.findIndex((part, i) => part !== previous[i]);
+	return index !== -1 && current[index] > previous[index];
+}
+
 /** Choose the next release tag in this manifest's series, including retired tag-only builds. */
 export function nextReleaseVersion(base, occupiedTags) {
 	if (typeof base !== "string" || !CORE_VERSION.test(base)) {

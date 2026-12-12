@@ -8,6 +8,16 @@ import { fileURLToPath } from "node:url";
 const ZIP_NAME = /^PiDeck-Q-(\d+\.\d+\.\d+(?:\.[1-9]\d*)?)-win\.zip$/;
 const RUNTIME_NOTE = "Windows x64 requirements: Microsoft Edge WebView2 Runtime and the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).";
 
+/** GitHub can create an unprotected environment implicitly. Never treat that as approval.
+ * Review history is scoped to a run, not an attempt, so do not reuse it on reruns. */
+export function requireReleaseApproval(reviews, attempt) {
+	if (attempt !== "1") throw new Error("Start a fresh workflow instead of reusing an earlier approval.");
+	const relevant = reviews.filter((review) => review.environments.some(({ name }) => name === "windows-release"));
+	if (!relevant.length || !relevant.every((review) => review.state === "approved" && review.user?.type === "User")) {
+		throw new Error("No human approval for windows-release. Configure Required reviewers and approve the tested ZIP.");
+	}
+}
+
 /** Only a completed preview from this workflow and the requested main commit is eligible. */
 export function previewArtifactName(run, workflowId, sha) {
 	if (run.workflow_id !== workflowId || run.event !== "workflow_dispatch" || run.head_branch !== "main"
@@ -67,6 +77,12 @@ async function main(command, env) {
 		return;
 	}
 	if (command !== "publish") throw new Error("Expected plan or publish.");
+	if (env.GITHUB_EVENT_NAME === "push") {
+		if (runId !== env.GITHUB_RUN_ID) throw new Error("Automatic releases must use the current run's ZIP.");
+	} else if (env.GITHUB_EVENT_NAME !== "workflow_dispatch") {
+		throw new Error("Unexpected release event.");
+	}
+	requireReleaseApproval(JSON.parse(api(`actions/runs/${env.GITHUB_RUN_ID}/approvals`)), env.GITHUB_RUN_ATTEMPT);
 	await promoteWindowsRelease({ dir: "release-asset", digest, sha, notes, prerelease: env.PRERELEASE === "true" }, {
 		hasRelease: (version) => hasGitHubRelease(repo, version),
 		readMain: () => JSON.parse(api("git/ref/heads/main")),

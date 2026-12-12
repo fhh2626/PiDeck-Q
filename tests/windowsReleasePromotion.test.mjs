@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { hasGitHubRelease, previewArtifactName, promoteWindowsRelease } from "../scripts/publish-windows-release.mjs";
+import { hasGitHubRelease, previewArtifactName, promoteWindowsRelease, requireReleaseApproval } from "../scripts/publish-windows-release.mjs";
 
 const sha = "a".repeat(40);
 const version = "0.5.1.1";
@@ -26,6 +26,17 @@ function fixture(t, { tip = sha, tag = sha, reserveError, existing = [] } = {}) 
 	};
 	return { asset, calls, deps, args: { dir, digest, sha, notes: "Main changes", prerelease: false } };
 }
+
+test("publishing requires a human review of this environment and cannot replay an approval", () => {
+	const approval = { environments: [{ name: "windows-release" }], state: "approved", user: { type: "User" } };
+	assert.doesNotThrow(() => requireReleaseApproval([approval], "1"));
+	for (const reviews of [[], [{ ...approval, environments: [{ name: "staging" }] }],
+		[{ ...approval, state: "pending" }], [approval, { ...approval, state: "rejected" }],
+		[{ ...approval, user: { type: "Bot" } }]]) {
+		assert.throws(() => requireReleaseApproval(reviews, "1"), /No human approval/);
+	}
+	assert.throws(() => requireReleaseApproval([approval], "2"), /fresh workflow/);
+});
 
 test("only a successful main preview of the expected workflow and SHA qualifies", () => {
 	const preview = { workflow_id: 11, event: "workflow_dispatch", head_branch: "main", head_sha: sha,

@@ -4,9 +4,32 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { nativeBuildVersion, nextReleaseVersion } from "../scripts/lib/release-version.mjs";
+import { isReleaseIncrease, nativeBuildVersion, nextReleaseVersion } from "../scripts/lib/release-version.mjs";
 
 const base = "0.5.1";
+
+test("automatic Windows builds require a numeric stable version increase", () => {
+	assert.equal(isReleaseIncrease("0.5.9", "0.5.10"), true);
+	assert.equal(isReleaseIncrease("0.9.9", "1.0.0"), true);
+	assert.equal(isReleaseIncrease("0.6.0", "0.5.99"), false);
+	assert.equal(isReleaseIncrease(base, base), false);
+	assert.throws(() => isReleaseIncrease(base, `${base}-beta`), /stable/);
+});
+
+test("automatic release planning refuses occupied versions instead of numbering a rebuild", () => {
+	const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+	const plan = (input) => spawnSync(process.execPath, ["scripts/plan-windows-release.mjs", "--exact"], {
+		encoding: "utf8", input, env: { ...process.env, GITHUB_OUTPUT: "" },
+	});
+	const unused = plan("\n");
+	assert.equal(unused.status, 0, unused.stderr);
+	assert.ok(unused.stdout.includes(`PiDeck-Q-${version}-win.zip`));
+	for (const tag of [version, `v${version}`, `${version}.1`]) {
+		const taken = plan(`${tag}\n`);
+		assert.notEqual(taken.status, 0);
+		assert.match(taken.stderr, /already reserved/);
+	}
+});
 
 test("an unused package version becomes the release version", () => {
 	assert.equal(nextReleaseVersion(base, ["0.5.0", "0.5.10", "0.5.1-beta.1"]), base);
