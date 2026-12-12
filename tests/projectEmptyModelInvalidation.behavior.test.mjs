@@ -13,6 +13,7 @@ async function setup(host, getSettings, listModels = async () => [{ provider: re
 	const atoms = host.load("src/renderer/src/atoms/model-atoms.ts");
 	const store = createStore();
 	const created = [];
+	const launches = [];
 	const notices = [];
 	const { ProjectEmptyState } = host.load("src/renderer/src/components/session/ProjectEmptyState.tsx", {
 		stubs: {
@@ -32,13 +33,41 @@ async function setup(host, getSettings, listModels = async () => [{ provider: re
 	});
 	const mounted = await host.mount(ProjectEmptyState, {
 		activeProject: { id: "project", path: "/project" },
-		onCreateAgent: (preferences) => created.push(preferences),
-		onCreateAnonymous: (preferences) => created.push(preferences),
+		onCreateAgent: (preferences) => { launches.push("draft"); created.push(preferences); },
+		onCreateAnonymous: (preferences) => { launches.push("anonymous"); created.push(preferences); },
 		onAddProject() {},
 	}, (node) => host.React.createElement(Provider, { store }, node));
 	const surface = () => nodes(mounted.result(), (node) => node.type === "EmptyState")[0].props;
-	return { atoms, store, mounted, created, notices, surface };
+	return { atoms, store, mounted, created, launches, notices, surface };
 }
+
+test("welcome actions use explicit Pi settings without consulting the fallback catalog", async () => {
+	await withHookHost(async (host) => {
+		let fallbackReads = 0;
+		const env = await setup(host, async () => ({ parsed: { defaultProvider: "custom", defaultModel: "old/model", defaultThinkingLevel: "high" } }),
+			undefined, async () => { fallbackReads++; return { parsed: {} }; });
+		const actions = nodes(env.surface().actions, (node) => node.type === "Button");
+		assert.equal(actions.length, 2);
+		for (const button of actions) await host.act(async () => button.props.onClick());
+		assert.equal(fallbackReads, 0);
+		assert.deepEqual(env.launches, ["draft", "anonymous"]);
+		for (const choice of env.created) {
+			assert.equal(choice.model.provider, "custom");
+			assert.equal(choice.model.modelId, "old/model");
+			assert.equal(choice.thinkingLevel, "high");
+		}
+	});
+});
+
+test("an unconfigured welcome page falls back to the first model, unlike an explicit deletion", async () => {
+	await withHookHost(async (host) => {
+		const env = await setup(host, async () => ({ parsed: {} }), undefined,
+			async () => ({ parsed: { providers: { custom: { models: [replacement, { id: "other" }] } } } }));
+		await host.act(async () => env.surface().onCreate());
+		assert.equal(env.created[0].model.provider, replacement.provider);
+		assert.equal(env.created[0].model.modelId, replacement.id);
+	});
+});
 
 test("a late empty-state default cannot restore a removed model or launch through the fallback action", async () => {
 	await withHookHost(async (host) => {

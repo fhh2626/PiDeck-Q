@@ -4,9 +4,19 @@ import { rmSync } from "node:fs";
 import test from "node:test";
 import { backendFixtureSettings, createBackendFixture, createFakePi } from "./helpers/native2BackendHarness.mjs";
 
+test("backend fixtures skip editor discovery unless the scenario requests a clean first launch", () => {
+	const { externalEditors } = backendFixtureSettings({}, {});
+	assert.equal(externalEditors.vscode.enabled, false);
+	assert.ok(externalEditors.vscode.command);
+	assert.deepEqual(backendFixtureSettings({ externalEditors: {} }, {}).externalEditors, {});
+	const custom = { cursor: { enabled: true, command: "fixture-cursor" } };
+	assert.deepEqual(backendFixtureSettings({ externalEditors: custom }, {}).externalEditors, custom);
+});
+
 test("backend fixture singleton opt-out is explicit and preserves the scenario's own setting", () => {
-	assert.deepEqual(backendFixtureSettings({}, {}), { theme: "system" });
-	assert.deepEqual(backendFixtureSettings({}, { PIDECK_TEST_SINGLE_INSTANCE: "0" }), { theme: "system", singleInstance: false });
+	const defaults = { theme: "system", externalEditors: { vscode: { enabled: false, command: "fixture-editor" } } };
+	assert.deepEqual(backendFixtureSettings({}, {}), defaults);
+	assert.deepEqual(backendFixtureSettings({}, { PIDECK_TEST_SINGLE_INSTANCE: "0" }), { ...defaults, singleInstance: false });
 	assert.equal(backendFixtureSettings({ singleInstance: true }, { PIDECK_TEST_SINGLE_INSTANCE: "0" }).singleInstance, true);
 	assert.equal(backendFixtureSettings({ singleInstance: false }, {}).singleInstance, false);
 });

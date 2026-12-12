@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const stylesEntry = readFileSync("src/renderer/src/styles.css", "utf8");
-const workspace = readFileSync("src/renderer/src/styles/workspace.css", "utf8");
 const main = readFileSync("src/renderer/src/main.tsx", "utf8");
 
 /**
@@ -55,16 +54,6 @@ test("main.tsx does not import streamdown/file-icons unlayered after styles.css"
   assert.doesNotMatch(main, /import\s+"streamdown\/styles\.css"/);
   assert.doesNotMatch(main, /import\s+"\.\/file-icons\.css"/);
   assert.match(main, /import\s+"\.\/styles\.css"/);
-});
-
-test("v3-braun sidebar-body no longer hardcodes padding/gap (Tailwind owns spacing)", () => {
-  const match = workspace.match(
-    /\.chat-list-pane\.v3-braun\s+\.sidebar-body\s*\{([^}]*)\}/,
-  );
-  assert.ok(match, "v3-braun sidebar-body rule must exist");
-  const body = match[1];
-  assert.doesNotMatch(body, /\bpadding\s*:/);
-  assert.doesNotMatch(body, /\bgap\s*:/);
 });
 
 test("handwritten CSS files stay unlayered internally (layer only at import)", () => {

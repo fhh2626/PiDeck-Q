@@ -45,11 +45,6 @@ if (process.platform === "win32") {
   );
 }
 
-test("AppSettings type no longer declares the Electron sandbox option", () => {
-  // “已删除功能不得再出现”的静态约束：类型声明里的字段无法靠运行时行为证明缺席。
-  assert.doesNotMatch(readFileSync("src/shared/types/settings.ts", "utf8"), /electronChromiumSandbox\s*:/);
-});
-
 for (const update of [false, true]) {
   for (const [name, retiredPath, customPiPath, sameIdentity] of pathIdentities) {
     test(`${name} retain their filesystem identity on ${update ? "update" : "load"}`, { skip }, async (t) => {

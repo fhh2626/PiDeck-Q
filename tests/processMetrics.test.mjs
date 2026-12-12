@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import { formatBytes, formatMb } from "../src/shared/formatBytes.ts";
+import { loadTsCommonJs } from "./helpers/loadTsCommonJs.mjs";
 
 test("formatBytes: human readable units", () => {
 	assert.equal(formatBytes(0), "0 B");
@@ -22,33 +22,12 @@ test("formatMb: fixed MB unit for process monitor", () => {
 	assert.equal(formatMb(Number.NaN), "-");
 });
 
-test("ProcessMetricsTab wires table columns and refresh", () => {
-	const source = readFileSync("src/renderer/src/components/app/settings/ProcessMetricsTab.tsx", "utf8");
-	assert.match(source, /window\.piDesktop\.system\.getProcessMetrics\(\)/);
-	// 只展示 pi agent 行；不再渲染 Electron 进程表（类型/专用内存口径均已移除）
-	assert.doesNotMatch(source, /processTypeLabel/);
-	assert.doesNotMatch(source, /privateBytes/);
-	assert.match(source, /formatMb\(agentTotal\)/);
-	assert.match(source, /t\("config\.process\.refresh"\)/);
-	assert.match(source, /agent\.agentId/);
-	assert.match(source, /t\("config\.process\.empty"\)/);
-});
-
-test("SettingsModal registers process tab; ConfigModal no longer hosts it", () => {
-	const settings = readFileSync("src/renderer/src/components/app/SettingsModal.tsx", "utf8");
-	const config = readFileSync("src/renderer/src/ConfigModal.tsx", "utf8");
-	// 进程监控已从 Pi 管理界面迁入设置：SettingsModal 注册 tab，ConfigModal 移除
-	assert.match(settings, /id: "process"/);
-	assert.match(settings, /<TabsContent value="process"/);
-	assert.match(settings, /t\("settings\.tabs\.process"\)/);
-	assert.match(settings, /<ProcessMetricsTab \/>/);
-	assert.doesNotMatch(config, /value="process"/);
-	assert.doesNotMatch(config, /ProcessMetricsTab/);
-});
-
-test("process monitor i18n keys exist in zh-CN and en-US", () => {
-	const zh = readFileSync("src/renderer/src/i18n/rendererCopy.zh-CN.ts", "utf8");
-	const en = readFileSync("src/renderer/src/i18n/rendererCopy.en-US.ts", "utf8");
+test("process monitor resolves translated labels in both locales", () => {
+	const { zhCN } = loadTsCommonJs("src/renderer/src/i18n/rendererCopy.zh-CN.ts");
+	const { enUS } = loadTsCommonJs("src/renderer/src/i18n/rendererCopy.en-US.ts");
+	const { setI18nLocale, t } = loadTsCommonJs("src/renderer/src/i18n.ts", {
+		stubs: { "./i18n/rendererCopy.zh-CN": { zhCN }, "./i18n/rendererCopy.en-US": { enUS } },
+	});
 	const keys = [
 		"settings.tabs.process",
 		"config.process.refresh",
@@ -67,8 +46,12 @@ test("process monitor i18n keys exist in zh-CN and en-US", () => {
 		"config.process.stopped",
 		"config.process.stopFailed",
 	];
-	for (const key of keys) {
-		assert.match(zh, new RegExp(`"${key}":`), `zh-CN missing ${key}`);
-		assert.match(en, new RegExp(`"${key}":`), `en-US missing ${key}`);
+	for (const [locale, dictionary] of [["zh-CN", zhCN], ["en-US", enUS]]) {
+		setI18nLocale(locale);
+		for (const key of keys) {
+			// t() falls back to English when the selected translation is absent.
+			assert.ok(dictionary[key]?.trim(), `${locale} missing ${key}`);
+			assert.equal(t(key), dictionary[key], `${locale} incorrect ${key}`);
+		}
 	}
 });

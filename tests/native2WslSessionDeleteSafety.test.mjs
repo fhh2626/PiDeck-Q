@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, 
 import { join } from "node:path";
 import test from "node:test";
 import { nativeBuildPaths } from "./helpers/nativeBuildPaths.mjs";
-import { resolveBackendExecutable, startBackendSession } from "./helpers/native2BackendHarness.mjs";
+import { awaitBackendEvent, resolveBackendExecutable, startBackendSession } from "./helpers/native2BackendHarness.mjs";
 
 const launcher = nativeBuildPaths("PiDeck-FakeWsl").map((path) => join(process.cwd(), path)).find(existsSync);
 const runId = "11111111-2222-4333-8444-555555555555";
@@ -16,9 +16,10 @@ const linuxFile = `${linuxRoot}/protected.jsonl`;
 const wslRuntimeSkip = process.platform === "win32" ? false : "WSL runtime launch requires a Windows backend";
 
 /** A fake distribution backed exclusively by this test's temporary directory. */
-async function fixture(t, outsideRecord = false, foreignRecord = false, uppercaseTree = false, aliasTree = false, reverseAlias = false, otherUser = false, variant = "", language = "en-US") {
+async function fixture(t, outsideRecord = false, foreignRecord = false, uppercaseTree = false, aliasTree = false, reverseAlias = false, otherUser = false, variant = "", language = "en-US", backendArgs = []) {
   let home, sessions, log, scenarioPath;
   const f = await startBackendSession(t, {
+    backendArgs,
     settings: { language, wslEnabled: true, wslDistro: "Ubuntu", wslUser: "dev" },
     prepare: (fixture) => {
       const project = join(fixture.root, "project");
@@ -656,10 +657,19 @@ if (resolveBackendExecutable() && launcher) {
     assert.ok(existsSync(join(f.sessions, "unrelated.jsonl")));
   });
   test("identity timeout releases WSL admission and leaves data intact for retry", async (t) => {
-    const f = await fixture(t, false, false, false, true);
-    f.patchScenario({ identityDelayMs: 13000 });
+    const deadline = 1500;
+    const f = await fixture(t, false, false, false, true, false, false, "", "en-US", [
+      `--test-wsl-identity-ms=${deadline}`,
+    ]);
+    f.patchScenario({ identityDelayMs: deadline * 2 });
+    const previous = f.commands().length;
+    const started = performance.now();
     const deletion = await f.invoke("sessions:catalog-delete", ["alias-parent"]);
+    assert.ok(f.commands().slice(previous).some(({ argv }) => argv.includes("pideck-delete-identities")));
+    assert.ok(performance.now() - started >= deadline * 0.9, "identity verification failed before the deadline");
     assert.equal(deletion.payload.ok, false);
+    assert.match(deletion.payload.error.message, /Unable to verify session deletion identity/);
+    assert.equal(f.commands().some(isStorageMutation), false);
     assert.ok(existsSync(join(f.sessions, "parent", "child.jsonl")));
     f.patchScenario({ identityDelayMs: 0 });
     const retry = await f.invoke("sessions:catalog-delete", ["alias-parent"]);
@@ -673,8 +683,7 @@ if (resolveBackendExecutable() && launcher) {
     await waitForCommand(f, previous, "pideck-delete-identities");
     const started = Date.now();
     f.host.emit("application.prepareQuit");
-    const result = await Promise.race([f.backend.exited, new Promise((resolve) => setTimeout(() => resolve(null), 3000))]);
-    assert.ok(result, "shutdown must not await all queued identity probes");
+    const result = await awaitBackendEvent(f.backend.exited, 3000, "shutdown must not await all queued identity probes");
     assert.equal(result.code, 0, JSON.stringify(result));
     assert.ok(Date.now() - started < 3000);
     assert.ok(existsSync(join(f.sessions, "parent", "child.jsonl")));

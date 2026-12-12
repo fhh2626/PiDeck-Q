@@ -1,5 +1,6 @@
 #include "DeletionIdentity.h"
 
+#include "../../TestDeadline.h"
 #include "../ChannelRegistry.h"
 #include "../sessions/SessionCatalogStore.h"
 #include "../sessions/SessionIdentity.h"
@@ -238,6 +239,8 @@ QHash<QString, QString> resolve(const SessionFs &fs, const QStringList &paths)
     }
     if (unique.size() > 10'000 || bytes > 2 * 1024 * 1024)
         throw ChannelError(QStringLiteral("WSL session identity resolution limit exceeded"));
+    // Keep a single deadline across all batches, including late successful replies.
+    const int timeoutMs = fixtureDeadline(QStringLiteral("--test-wsl-identity-ms="), 12'000, 500);
     QElapsedTimer budget;
     budget.start();
     for (qsizetype start = 0; start < unique.size();) {
@@ -248,7 +251,7 @@ QHash<QString, QString> resolve(const SessionFs &fs, const QStringList &paths)
             length += path.size() + 4;
             batch.append(path);
         } while (start < unique.size() && length + unique.at(start).size() < 6000);
-        const int remaining = 12'000 - int(budget.elapsed());
+        const int remaining = timeoutMs - int(budget.elapsed());
         if (remaining <= 0)
             throw ChannelError(QStringLiteral("WSL session identity resolution timed out"));
         QStringList args{QStringLiteral("sh"), QStringLiteral("-c"), IDENTITY_SCRIPT,
@@ -257,7 +260,7 @@ QHash<QString, QString> resolve(const SessionFs &fs, const QStringList &paths)
         const sessioncmd::Result result = fs.runCapture(args, remaining, 4 * 1024 * 1024);
         // Under heavy load the subprocess timer may be delivered late. A successful
         // late reply must not turn an expired admission probe into deletion authority.
-        if (budget.elapsed() >= 12'000)
+        if (budget.elapsed() >= timeoutMs)
             throw ChannelError(QStringLiteral("WSL session identity resolution timed out"));
         if (!result.ok() || !result.stdoutLosslessUtf8)
             throw ChannelError(QStringLiteral("Unable to resolve WSL session identities"));

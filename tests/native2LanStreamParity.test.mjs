@@ -11,6 +11,7 @@ import {
 	httpRequest,
 	resolveBackendExecutable,
 	startBackendSession,
+	awaitBackendEvent,
 } from "./helpers/native2BackendHarness.mjs";
 import { waitFor } from "./helpers/native2RuntimeEvents.mjs";
 
@@ -1087,12 +1088,7 @@ if (!executable) {
 			// `applySettings` would only hot-swap the token and leave this stream alive.
 			const restarted = await session.invoke("settings:restart-web-service");
 			assert.equal(restarted.payload.ok, true, JSON.stringify(restarted.payload));
-			await Promise.race([
-				live.ended,
-				new Promise((_, reject) =>
-					setTimeout(() => reject(new Error("restart must drop the live stream")), 10_000),
-				),
-			]);
+			await awaitBackendEvent(live.ended, 10_000, "restart must drop the live stream");
 
 			// The same endpoint is back with the persisted token, and it is still token-gated.
 			const health = await api(session.port, "/api/health");

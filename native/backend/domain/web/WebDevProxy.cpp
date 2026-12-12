@@ -1,6 +1,7 @@
 #include "WebDevProxy.h"
 
 #include "WebDevUpstream.h"
+#include "../../TestDeadline.h"
 
 #include <QAbstractSocket>
 #include <QByteArray>
@@ -88,7 +89,8 @@ public:
         // allowed to stream for as long as it takes.
         m_deadline = new QTimer(this);
         m_deadline->setSingleShot(true);
-        m_deadline->setInterval(m_options.headTimeoutMs);
+        m_deadline->setInterval(fixtureDeadline(QStringLiteral("--test-dev-head-ms="),
+                                                m_options.headTimeoutMs, 250));
         connect(m_deadline, &QTimer::timeout, this, [this] { onDeadline(); });
         m_deadline->start();
 

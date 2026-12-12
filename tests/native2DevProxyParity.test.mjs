@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
-import { resolveBackendExecutable, startBackendSession } from "./helpers/native2BackendHarness.mjs";
+import { awaitBackendEvent, resolveBackendExecutable, startBackendSession } from "./helpers/native2BackendHarness.mjs";
 import {
 	MockVite,
 	RawWebSocketClient,
@@ -209,7 +209,7 @@ if (!executable) {
 		 *
 		 * `target` is the `PIDECK_DEV_RENDERER_URL` value; omit it for the bundle path.
 		 */
-		async function startProxy(t, { target, settings = {}, webRenderer = false } = {}) {
+		async function startProxy(t, { target, settings = {}, webRenderer = false, backendArgs = [] } = {}) {
 			const port = await freePort();
 			const session = await startBackendSession(t, {
 				projects: [{ id: "web", path: projectPath }],
@@ -221,6 +221,7 @@ if (!executable) {
 					webServiceAccessToken: SECRET,
 					...settings,
 				},
+				backendArgs,
 				env: target === undefined ? {} : { PIDECK_DEV_RENDERER_URL: target },
 				prepare: webRenderer
 					? (fixture) => {
@@ -543,20 +544,21 @@ if (!executable) {
 			const vite = await startVite(t, {
 				routes: { "/hang.js": { hang: true } },
 			});
-			const { port } = await startProxy(t, { target: vite.origin });
+			const deadline = 600;
+			const { port } = await startProxy(t, { target: vite.origin, backendArgs: [`--test-dev-head-ms=${deadline}`] });
 			const cookie = await login(port);
 
 			const started = Date.now();
-			const response = await boundedRequest(port, "/hang.js", { headers: { cookie }, timeoutMs: 50_000 });
+			const response = await boundedRequest(port, "/hang.js", { headers: { cookie }, timeoutMs: 5000 });
 			const elapsedMs = Date.now() - started;
 			assert.equal(response.status, 503);
 			assert.deepEqual(JSON.parse(response.body.toString("utf8")), {
 				code: "webError.internal",
 				error: "Renderer dev server not ready",
 			});
-			// The deadline is 30 s: an immediate fallback would mean the relay never connected.
-			assert.ok(elapsedMs >= 25_000, `answered before the deadline: ${elapsedMs} ms`);
-			assert.ok(elapsedMs < 45_000, `deadline not enforced: ${elapsedMs} ms`);
+			// Qt coarse timers can fire slightly early. An immediate rejection is not a timeout.
+			assert.ok(elapsedMs >= deadline * 0.9, `answered before the deadline: ${elapsedMs} ms`);
+			assert.ok(elapsedMs < 4000, `deadline not enforced: ${elapsedMs} ms`);
 			assert.equal(vite.requests.at(-1).hang, true);
 		});
 
@@ -646,11 +648,8 @@ if (!executable) {
 			assert.equal(client.status, 101);
 
 			session.host.emit("application.prepareQuit");
-			const exited = await Promise.race([
-				session.backend.exited,
-				new Promise((resolve) => setTimeout(() => resolve(null), 8_000)),
-			]);
-			assert.ok(exited, "the backend did not exit after prepareQuit with proxy relays present");
+			const exited = await awaitBackendEvent(session.backend.exited, 8_000,
+				"the backend did not exit after prepareQuit with proxy relays present");
 			assert.equal(exited.code, 0, `the backend exited with ${exited.code}`);
 		});
 	});

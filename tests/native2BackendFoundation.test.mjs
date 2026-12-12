@@ -16,6 +16,7 @@ import {
 	rawHttp,
 	spawnBackend,
 	waitForRendererReady,
+	awaitBackendEvent,
 } from "./helpers/native2BackendHarness.mjs";
 
 const executable = resolveBackendExecutable();
@@ -409,11 +410,7 @@ if (executable) {
 		});
 		await waitForRendererReady(host);
 		await host.stop();
-		const exit = await Promise.race([
-			process_.exited,
-			new Promise((resolve) => setTimeout(() => resolve({ code: "timeout" }), 5_000)),
-		]);
-		assert.notEqual(exit.code, "timeout", "backend kept running without the host");
+		await awaitBackendEvent(process_.exited, 5_000, "backend kept running without the host");
 	});
 } else if (requireBackend) {
 	test("native2 backend foundation requires a built PiDeckBackend", () => {

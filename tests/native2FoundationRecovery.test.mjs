@@ -10,6 +10,7 @@ import {
 	httpRequest,
 	resolveBackendExecutable,
 	startBackendSession,
+	awaitBackendEvent,
 } from "./helpers/native2BackendHarness.mjs";
 // The oracle's own CSV parser and header, not a re-implementation: a C++ sampling run must be
 // readable by the native memory-profile analyzer.
@@ -531,10 +532,7 @@ if (executable) {
 		const started = Date.now();
 		session.host.emit("application.prepareQuit", {});
 		await session.host.waitForEvent("application.readyToExit", 5_000);
-		const exit = await Promise.race([
-			session.backend.exited,
-			new Promise((resolve) => setTimeout(() => resolve({ kind: "timeout" }), 4_000)),
-		]);
+		const exit = await awaitBackendEvent(session.backend.exited, 4_000, "backend did not exit on its own");
 		assert.equal(exit.code, 0, `backend did not exit on its own: ${JSON.stringify(exit)}`);
 		assert.ok(Date.now() - started < 1_500, `quit took ${Date.now() - started} ms`);
 	});

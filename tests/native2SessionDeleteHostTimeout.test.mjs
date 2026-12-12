@@ -8,9 +8,10 @@ import { writeSessionFile } from "./helpers/native2RuntimeEvents.mjs";
 const { skip } = backendTestAvailability();
 
 /** Real bridge requests stay unfinished until this fixture explicitly responds. */
-async function fixture(t) {
+async function fixture(t, backendArgs = []) {
   let file;
   const f = await startBackendSession(t, {
+    backendArgs,
     hostHandlers: { "shell.trashItem": () => undefined, "shell.openExternal": () => undefined },
     prepare(directory) {
       const project = join(directory.root, "project");
@@ -31,11 +32,24 @@ async function fixture(t) {
   return { f, file, record };
 }
 
+test("a stale test environment cannot shorten ordinary host requests", { skip }, async (t) => {
+  const f = await startBackendSession(t, {
+    env: { PIDECK_TEST_HOST_DEADLINE_MS: "250" },
+    hostHandlers: { "shell.openExternal": () => undefined },
+  });
+  const pending = f.invoke("app:open-external", ["https://example.invalid/delayed-response"]);
+  const request = await f.host.waitForRequest("shell.openExternal");
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  f.host.respond(request.id, null);
+  const result = await pending;
+  assert.equal(result.payload.ok, true, JSON.stringify(result.payload));
+});
+
 test("a host trash timeout cannot admit a runtime before the pending mutation settles", {
   skip,
-  timeout: 60000,
+  timeout: 20000,
 }, async (t) => {
-  const { f, file, record } = await fixture(t);
+  const { f, file, record } = await fixture(t, ["--test-host-deadline-ms=500"]);
   const deletion = f.invoke("sessions:catalog-delete", [record.id]);
   let earlyResult;
   void deletion.then((result) => { earlyResult = result; });
@@ -45,9 +59,10 @@ test("a host trash timeout cannot admit a runtime before the pending mutation se
   const ordinary = f.invoke("app:open-external", ["https://example.invalid/host-timeout"]);
   await f.host.waitForRequest("shell.openExternal");
 
-  // Exercise the real 30-second transport deadline. The host still owns the
-  // already delivered destructive request and has sent no completion or refusal.
-  await new Promise((resolve) => setTimeout(resolve, 32000));
+  // The later ordinary request must expire while the earlier destructive one stays pending.
+  const ordinaryResult = await ordinary;
+  assert.equal(ordinaryResult.payload.ok, false);
+  assert.match(ordinaryResult.payload.error.message, /timed out/i);
   const settledBeforeHost = earlyResult;
   assert.ok(existsSync(file));
   const activation = await f.invoke("sessions:runtime-activate", [record.id]);
@@ -69,10 +84,6 @@ test("a host trash timeout cannot admit a runtime before the pending mutation se
     "The deletion must not report failure while its destructive host request remains unfinished");
   assert.equal((await deletion).payload.result, true,
     "The real host completion must finish the reserved catalog deletion");
-  const ordinaryResult = await ordinary;
-  assert.equal(ordinaryResult.payload.ok, false);
-  assert.match(ordinaryResult.payload.error.message, /timed out/i,
-    "Unrelated host RPCs must retain the normal request deadline");
 });
 
 test("host bridge loss settles pending trash and shuts down the backend", {

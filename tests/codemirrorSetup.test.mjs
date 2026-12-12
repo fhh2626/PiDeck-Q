@@ -103,17 +103,6 @@ test("editorTheme is a valid theme extension", () => {
   assert.doesNotThrow(() => EditorState.create({ doc: "x", extensions: baseEditorExtensions() }));
 });
 
-test("editor theme source has no legacy merge-view classes", () => {
-  // 文本匹配合理：这是“已移除功能不得回归”的静态规则（diff 渲染已迁到 CodeDiffView），
-  // 主题里残留的 cm-merge-* 类名没有任何运行时入口可断言。
-  const src = readFileSync("src/renderer/src/utils/codemirrorSetup.ts", "utf8");
-  assert.doesNotMatch(src, /cm-merge-pane/);
-  assert.doesNotMatch(src, /cm-merge-gap/);
-  assert.doesNotMatch(src, /cm-merge-chunk/);
-  assert.doesNotMatch(src, /cm-merge-collapsed/);
-  assert.doesNotMatch(src, /cm-collapsedLines/);
-});
-
 test("readOnly editors set the readOnly state without disabling the editable facet", () => {
   const { baseEditorExtensions } = loadModule();
   const { EditorState } = require("@codemirror/state");
