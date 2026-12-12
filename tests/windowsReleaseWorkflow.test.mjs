@@ -16,6 +16,10 @@ test("only manual dispatch starts a release, with no prior run or approval requi
 	assert.match(publish, /^    if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main' && inputs\.publish && needs\.windows\.result == 'success'$/m);
 });
 
+test("Windows prepares WebView2 before running the full packaged-host test suite", () => {
+	assert.match(windows, /run: \.\/scripts\/ensure-webview2\.ps1 -InstallIfMissing\n[\s\S]*?run: npm test\n/);
+});
+
 test("publication receives the same tested ZIP and hash even when only the publish job is retried", () => {
 	assert.match(windows, /run: npm test[\s\S]*run: npm run pack[\s\S]*7z t \$zip[\s\S]*Get-FileHash[\s\S]*actions\/upload-artifact/);
 	for (const output of ["sha256", "artifact"]) {

@@ -102,6 +102,31 @@ test("private CDP discovery rejects a target that redirects commands away from l
   await assert.rejects(connectFixturePage(0, { launch, connectClient: () => assert.fail("foreign target was connected") }), /ownership mismatch/);
 });
 
+/** Advance the deadline after one discovery attempt without waiting for a real boot timeout. */
+for (const stage of ["DevToolsActivePort", "/json/version", "/json/list", "page target", "page connection"]) {
+  test(`packaged host timeout identifies ${stage} without leaking process output`, async (t) => {
+    let expired = false;
+    const launch = await debugFixture(t, "owned-browser", "127.0.0.1", (request, response) => {
+      if (request.url === stage) { expired = true; response.destroy(); return true; }
+      if (stage === "page target" && request.url === "/json/list") { expired = true; response.end("[]"); return true; }
+      return false;
+    });
+    if (stage === "DevToolsActivePort") {
+      rmSync(launch.debugPortFile);
+      setImmediate(() => { expired = true; });
+    }
+    launch.output.stderr = "sensitive-test-marker";
+    await assert.rejects(connectFixturePage(0, {
+      launch, timeoutMs: 5000, now: () => expired ? Number.MAX_SAFE_INTEGER : Date.now(),
+      connectClient: () => { expired = true; throw new Error("sensitive-test-marker"); },
+    }), (error) => {
+      assert.ok(error.message.includes(stage), error.message);
+      assert.doesNotMatch(error.message, /sensitive-test-marker/);
+      return true;
+    });
+  });
+}
+
 test("private CDP discovery retries transient list and connection failures", async (t) => {
   let listFailures = 0;
   const launch = await debugFixture(t, "owned-browser", "127.0.0.1", (request, result) => {
