@@ -7,6 +7,8 @@ interface BeginForegroundChildInput {
 	description?: string;
 	authoredTask: string;
 	effectivePrompt: string;
+	outputMode?: ForegroundChildControl["outputMode"];
+	liveSummary?: ForegroundChildControl["liveSummary"];
 	cwd?: string;
 	outputPath?: string;
 	rerun?: PromptAuditRerunContract;
@@ -177,6 +179,8 @@ export function beginForegroundChild(control: ForegroundRunControl, input: Begin
 	const child: ForegroundChildControl = {
 		index: input.index,
 		agent: input.agent,
+		...(input.outputMode ? { outputMode: input.outputMode } : {}),
+		...(input.liveSummary ? { liveSummary: input.liveSummary } : {}),
 		...(input.description ? { description: input.description } : {}),
 		startedAt: now,
 		updatedAt: now,
@@ -214,6 +218,9 @@ export function updateForegroundChild(control: ForegroundRunControl, index: numb
 	const child = control.activeChildren?.get(index);
 	if (!child) return;
 	copyProgress(child, progress);
+	if (child.outputMode !== "file-only" && progress?.recentOutput?.length) {
+		child.summaryProgress = progress.recentOutput.slice(-8).join("\n").slice(-4000);
+	}
 	child.updatedAt = Date.now();
 	syncCurrentChild(control, child);
 }

@@ -13,8 +13,9 @@ import { isStorageCapacityError } from "../../shared/file-system-retry.ts";
 import { resolveEffectiveThinking, toModelInfo, type ModelInfo } from "../../shared/model-info.ts";
 import { beginForegroundChild, claimForegroundDispatch, currentSessionForegroundControls, finishForegroundChild, foregroundSchedulingSettled, settleForegroundSchedulingOwner, updateForegroundChild, withForegroundExecutionOwner } from "./foreground-control.ts";
 import { getLivePromptAudit, rewritePromptWithGuidance, updateLiveEffectivePrompt } from "./prompt-audit.ts";
-import { hasUnconfirmedForegroundExit, persistForegroundRunHistory, MAX_REMEMBERED_FOREGROUND_RUNS } from "./foreground-history.ts";
+import { hasUnconfirmedForegroundExit, persistForegroundRunHistory, rememberIncompleteSummary, MAX_REMEMBERED_FOREGROUND_RUNS } from "./foreground-history.ts";
 import { deferForegroundCompletion, publishWorkflowCompletion } from "./deferred-completion.ts";
+import { IncompleteChildError, requestChildSummary, retainedSummaryFields, workflowSummary } from "./on-demand-summary.ts";
 import { buildCompletionDetails, formatSingleCompletion, type CompletionNotification } from "../background/notify.ts";
 import { resolveExecutionAgentScope } from "../../agents/agent-scope.ts";
 import { handleManagementAction } from "../../agents/agent-management.ts";
@@ -632,7 +633,7 @@ function foregroundChildActivityFromProgress(progress: SingleResult["progress"] 
 	};
 }
 
-function rememberForegroundRun(state: SubagentState, input: { modelResponseAliases?: Record<string, string[]>; runId: string; mode: "single" | "parallel" | "chain"; cwd: string; sessionId: string | null; results: SingleResult[]; params: SubagentParamsLike; effectiveOutput?: string | boolean; effectiveOutputMode: OutputMode; extensionBindings?: ExtensionBindings }): void {
+function rememberForegroundRun(state: SubagentState, input: { allowSummaryModel: boolean; modelResponseAliases?: Record<string, string[]>; runId: string; mode: "single" | "parallel" | "chain"; cwd: string; sessionId: string | null; results: SingleResult[]; params: SubagentParamsLike; effectiveOutput?: string | boolean; effectiveOutputMode: OutputMode; extensionBindings?: ExtensionBindings }): void {
 	state.foregroundRuns ??= new Map();
 	const previous = state.foregroundRuns.get(input.runId);
 	const updatedAt = Date.now();
@@ -666,6 +667,7 @@ function rememberForegroundRun(state: SubagentState, input: { modelResponseAlias
 					turnBudgetExceeded: result.turnBudgetExceeded,
 				})),
 				...foregroundChildActivityFromProgress(result.progress),
+				...retainedSummaryFields(result, input.allowSummaryModel),
 				updatedAt,
 				...(result.exitUnconfirmed ? { exitUnconfirmed: true as const } : {}),
 				...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
@@ -749,6 +751,7 @@ function updateRememberedForegroundChild(state: SubagentState, input: { runId: s
 		...(input.result.context ? { context: input.result.context } : {}),
 		status: terminalStatus,
 		...foregroundChildActivityFromProgress(input.result.progress),
+		...retainedSummaryFields(input.result, false),
 		updatedAt,
 		exitUnconfirmed: input.result.exitUnconfirmed,
 		...(input.result.exitCode !== undefined ? { exitCode: input.result.exitCode } : {}),
@@ -1583,6 +1586,8 @@ async function resumeForegroundRun(options: {
 			agent: options.target.agent,
 			authoredTask: options.effectiveFollowUp,
 			effectivePrompt: revivedTask,
+			liveSummary: () => childSessionControls?.summary,
+			outputMode,
 			cwd: options.effectiveCwd,
 			outputPath,
 			rerun: undefined,
@@ -1611,6 +1616,7 @@ async function resumeForegroundRun(options: {
 		}));
 		options.input.deps.state.foregroundControls.set(runId, foregroundControl);
 		options.input.deps.state.lastForegroundControlId = runId;
+		persistRememberedForegroundRuns(options.input.deps.state);
 		options.input.deps.activateSupervisorTransport?.();
 		options.input.deps.refreshResultDelivery?.();
 
@@ -1623,6 +1629,7 @@ async function resumeForegroundRun(options: {
 			} finally {
 				recordRun(options.target.agent, options.effectiveFollowUp, terminalResult.exitCode, terminalResult.progressSummary?.durationMs ?? 0, terminalResult);
 				rememberForegroundRun(options.input.deps.state, {
+					allowSummaryModel: !usageBudget.budget && !options.input.signal?.aborted && !interruptController.signal.aborted,
 					modelResponseAliases,
 					runId,
 					mode: "single",
@@ -1807,6 +1814,13 @@ async function resumeForegroundRun(options: {
 				...(options.target.launchContractDigest ? { sourceLaunchContractDigest: options.target.launchContractDigest } : {}),
 			},
 		};
+	} catch (error) {
+		if (!finalized && foregroundControl?.activeChildren?.size) {
+			rememberIncompleteSummary(options.input.deps.state, foregroundControl, error);
+			persistRememberedForegroundRuns(options.input.deps.state);
+			throw new IncompleteChildError(options.input.deps.state, runId, error);
+		}
+		throw error;
 	} finally {
 		if (!awaitingDetachExit && !finalized) {
 			// 未经过终态收口的退出（启动失败/中止）同样不能留下临时的结构化输出目录；
@@ -2650,7 +2664,8 @@ function toExecutionErrorResult(params: SubagentParamsLike, error: unknown, cont
 		{
 			content: [{ type: "text", text: message }],
 			isError: true,
-			details: { mode: getRequestedModeLabel(params), results: [] },
+			details: { mode: getRequestedModeLabel(params), results: [],
+				...(error instanceof IncompleteChildError ? { runId: error.runId, incompleteBrief: error.brief } : {}) },
 		},
 		contextSummary,
 	);
@@ -3292,6 +3307,8 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 			agent: params.agent!,
 			authoredTask,
 			effectivePrompt: task,
+			liveSummary: () => childSessionControls?.summary,
+			outputMode: effectiveOutputMode,
 			cwd: singleCwd,
 			outputPath,
 			rerun: { params: { ...params, task: authoredTask, async: params.async ?? false } },
@@ -3318,13 +3335,14 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 				}
 			},
 		}));
+		persistRememberedForegroundRuns(deps.state);
 	}
 
 	const modelResponseAliases = deps.config.modelResponseAliases === undefined ? undefined : structuredClone(deps.config.modelResponseAliases);
-	const forwardSingleUpdate = onUpdate
+	const forwardSingleUpdate = onUpdate || foregroundControl
 		? (update: AgentToolResult<Details>) => {
 			if (foregroundControl) updateForegroundChild(foregroundControl, 0, update.details?.progress?.[0]);
-			onUpdate(update);
+			onUpdate?.(update);
 		}
 		: undefined;
 
@@ -3468,7 +3486,12 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 		}));
 		r = launched.detached && detachedWorkflowChild ? await detachedWorkflowChild : launched;
 	} catch (error) {
+		if (foregroundControl) {
+			rememberIncompleteSummary(deps.state, foregroundControl, error);
+			persistRememberedForegroundRuns(deps.state);
+		}
 		await cleanupSingleWorktree();
+		if (deps.state.incompleteSummaryRuns?.has(runId)) throw new IncompleteChildError(deps.state, runId, error);
 		throw error;
 	} finally {
 		// An attached runSync rejection still owns its child and structured runtime.
@@ -3527,7 +3550,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 		usageBudget: usageBudgetState(data.usageBudget, totalCost),
 		...(worktreeHandoff?.reference ? { parallelHandoff: worktreeHandoff.reference } : {}),
 	}));
-	rememberForegroundRun(deps.state, { modelResponseAliases, runId, mode: "single", cwd: singleCwd, sessionId: data.parentSessionId, results: details.results, params, effectiveOutput, effectiveOutputMode, extensionBindings: params.extensionBindings });
+	rememberForegroundRun(deps.state, { allowSummaryModel: !data.usageBudget && !data.inheritedUsageBudget && !signal.aborted && !interruptController.signal.aborted, modelResponseAliases, runId, mode: "single", cwd: singleCwd, sessionId: data.parentSessionId, results: details.results, params, effectiveOutput, effectiveOutputMode, extensionBindings: params.extensionBindings });
 
 	const suppressRoutineResultIntercom = shouldSuppressRoutineResultIntercom({ suppressRoutineResultIntercom: params.suppressRoutineResultIntercom, results: [r] });
 	if (!r.detached && !r.interrupted && !suppressRoutineResultIntercom) {
@@ -3675,7 +3698,7 @@ function workflowChildResult(
 	// script and the workflow summary read. Strip the brief body from the receipt
 	// text here so it is not duplicated in `output`/`error`; the aggregate render
 	// appends the formatted block once.
-	const recoveryBrief = result.details.results.find((child) => child.recoveryBrief)?.recoveryBrief;
+	const recoveryBrief = result.details.incompleteBrief ?? result.details.results.find((child) => child.recoveryBrief)?.recoveryBrief;
 	const receiptOutputWithoutBrief = recoveryBrief && recoveryBrief.text
 		? receiptOutput.split(recoveryBrief.text).join("").trim()
 		: receiptOutput;
@@ -3714,7 +3737,7 @@ function workflowChildResult(
 	const resolvedContexts = [...new Set(result.details.results.map((child) => child.context).filter((context): context is "fresh" | "fork" => context === "fresh" || context === "fork"))];
 	const runId = result.details.runId ?? result.details.asyncId;
 	let resumability: WorkflowScriptChildResult["resumability"];
-	if (result.details.results.some((child) => child.exitUnconfirmed)) {
+	if (result.details.incompleteBrief || result.details.results.some((child) => child.exitUnconfirmed)) {
 		resumability = { state: "not-resumable", reason: "the child has not confirmed exit" };
 	} else if (!runId || !resumeState) {
 		resumability = { state: "not-resumable", reason: runId ? "resumability was not inspected" : "child produced no run id" };
@@ -4704,6 +4727,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 								});
 								return child;
 							},
+							summary: (key, known) => workflowSummary(deps.state, foregroundSessionId, key, workflowChildRunIds.get(key), known),
 							status: async (keyOrRunId, workflowSignal) => workflowChildResult(keyOrRunId, await execute(randomUUID(), { action: "status", id: keyOrRunId }, workflowSignal, undefined, ctx, preserveActiveSession, workflowParentModel)),
 							resolveResume: (reference, _signal, index) => resolveWorkflowResume(reference, deps, ctx.sessionManager.getSessionFile() ?? null, index),
 							steer: (key, message, options, workflowSignal) => steerWorkflowChildByKey({ state: deps.state, workflowRunId: foregroundWorkflowRunId, key, message, options, signal: workflowSignal, resolveRunId: () => workflowChildRunIds.get(key) }),
@@ -5125,6 +5149,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					details: { mode: "management", results: [], spawnBudget, activeAsyncCapacity },
 				};
 			}
+			if (action === "summary") return requestChildSummary(paramsWithResolvedCwd, deps.state, ctx, signal);
 			if (action === "status" || action === "debug.run") {
 				if (!preserveActiveSession) deps.state.currentSessionId = resolveCurrentSessionId(ctx.sessionManager);
 				const targetRunId = paramsWithResolvedCwd.id ?? paramsWithResolvedCwd.runId;
@@ -6046,7 +6071,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				|| !result.isError || result.details.results.length) return result;
 			const firstText = result.content.find((part) => part.type === "text");
 			if (!firstText?.text) return result;
-			const brief = missingChildRecoveryBrief(firstText.text);
+			const brief = result.details.incompleteBrief ?? missingChildRecoveryBrief(firstText.text);
 			return { ...result, content: result.content.map((part) => part === firstText ? { ...firstText, text: `${firstText.text}\n\n${brief.text}` } : part) };
 		});
 	};

@@ -644,7 +644,10 @@ async function runSingleAttempt(
 				timeoutHardFinishTimer = undefined;
 			}
 		};
+		// Stop any read-only snapshot inference with this attempt, never the reverse.
+		const summaryScope = new AbortController();
 		const abortChild = (): void => {
+			summaryScope.abort();
 			if (!session || sessionSettled || lifecycleFinished) return;
 			void session.abort().catch(() => {
 				// The session settles through its prompt promise; abort failures are not separately actionable.
@@ -830,6 +833,7 @@ async function runSingleAttempt(
 
 		const finish = (code: number) => {
 			if (lifecycleFinished) return;
+			summaryScope.abort();
 			if (session) {
 				recoveryRuntimeByResult.set(result, {
 					...recoveryRuntimeByResult.get(result),
@@ -1474,6 +1478,8 @@ async function runSingleAttempt(
 				session = created;
 				// Read the existing context before prompting; it contains the original
 				// objective/results when this is a continuation of the same session.
+				// Retain the session's qualified registry id, not the launch shorthand or a provider response alias.
+				if (created.modelId) result.summaryModel = created.modelId;
 				recoveryRuntimeByResult.set(result, { priorMessages: created.messages.slice() });
 				created.detached = detached;
 				unsubscribe = created.subscribe((event) => processEvent(event as Parameters<typeof processEvent>[0]));
@@ -1484,7 +1490,11 @@ async function runSingleAttempt(
 					settle(undefined);
 					return;
 				}
-				options.onChildSession?.({ steer: (text) => created.steer(text), followUp: (text) => created.followUp(text) });
+				options.onChildSession?.({
+					steer: (text) => created.steer(text), followUp: (text) => created.followUp(text),
+					...(!options.usageBudget && created.modelId && options.outputMode !== "file-only"
+						? { summary: { model: created.modelId, signal: summaryScope.signal } } : {}),
+				});
 				const actualReadonlyModel = shared.readonlyExpected && getReadonlyChildModels(created)?.current;
 				if (shared.readonlyExpected && (!actualReadonlyModel || actualReadonlyModel.fullId !== shared.readonlyModel
 					|| actualReadonlyModel.api !== shared.readonlyExpected.api || created.modelId !== shared.readonlyModel || abortedBySignal || interruptedByControl || result.timedOut

@@ -34,9 +34,11 @@ export function stringifyYaml() { return unused("stringifyYaml")(); }
 export const parse = parseYaml;
 export const stringify = stringifyYaml;
 
+/** A test may opt in to a tool-free inference double. Unconfigured calls still fail loudly. */
+export const agentDouble = { create: unused("Agent") };
 export class Agent {
-	constructor() {
-		throw new Error("External stub 'Agent' was constructed during tests.");
+	constructor(options) {
+		return agentDouble.create(options);
 	}
 }
 

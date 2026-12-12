@@ -142,6 +142,20 @@ test("descriptions do not reference removed agent roles or request modes", () =>
 	}
 });
 
+test("the parent sees summary retrieval in tool descriptions and default prompt guidance", () => {
+	withSandbox(({ agentDir, cwd }) => {
+		const module = loadDescriptionModule();
+		writeFileSync(join(agentDir, CUSTOM_FILE), "CUSTOM DESCRIPTION", "utf8");
+		for (const text of [module.DEFAULT_SUBAGENT_TOOL_DESCRIPTION, module.COMPACT_SUBAGENT_TOOL_DESCRIPTION,
+			module.FULL_SUBAGENT_TOOL_DESCRIPTION, module.buildSubagentToolDescription({}, { ...silent, agentDir, cwd }),
+			module.buildSubagentToolPromptMetadata({}).promptGuidelines.join("\n")]) {
+			assert.match(text, /action:"summary",id/);
+			assert.match(text, /runs\.summary\(key\)/);
+			assert.match(text, /never resumes or interrupts/i);
+		}
+	});
+});
+
 test("built-in descriptions only use existing agent names", () => {
 	const module = loadDescriptionModule();
 	const builtinAgents = new Set(["readonly", "writable"]);

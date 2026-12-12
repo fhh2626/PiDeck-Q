@@ -99,6 +99,8 @@ export type RecoveryBriefAgentFactory = (options: RecoveryBriefAgentOptions) => 
 
 export interface CreateRecoveryBriefGeneratorOptions {
 	timeoutMs?: number;
+	/** Optional provider-side output cap for an on-demand summary. */
+	maxTokens?: number;
 	/** Test/config seam replacing the pi Agent transport. */
 	inference?: RecoveryBriefInference;
 	/** Test seam replacing the dynamic Agent module import. */
@@ -161,9 +163,10 @@ async function resolveBriefAuth(ctx: RecoveryBriefModelContext, model: RegistryM
 	}
 }
 
-function authWrappedStreamFn(base: StreamFn, auth: BriefAuth): StreamFn {
+function authWrappedStreamFn(base: StreamFn, auth: BriefAuth, maxTokens?: number): StreamFn {
 	return (model, context, streamOptions) => base(model, context, {
 		...(streamOptions ?? {}),
+		...(maxTokens ? { maxTokens: Math.min(maxTokens, streamOptions?.maxTokens ?? maxTokens) } : {}),
 		...(auth.apiKey ? { apiKey: auth.apiKey } : {}),
 		...(auth.env || streamOptions?.env ? { env: { ...(auth.env ?? {}), ...(streamOptions?.env ?? {}) } } : {}),
 		headers: { ...(streamOptions?.headers ?? {}), ...(auth.headers ?? {}) },
@@ -426,7 +429,7 @@ export function createRecoveryBriefGenerator(
 			}
 			if (controller.signal.aborted) return { ok: false, reason: "aborted" };
 
-			const streamFn = authWrappedStreamFn(streamOutcome.value, auth);
+			const streamFn = authWrappedStreamFn(streamOutcome.value, auth, options.maxTokens);
 			const thinkingLevel = resolveThinkingLevel(request.thinking);
 			const inferencePromise = inference({
 				model,

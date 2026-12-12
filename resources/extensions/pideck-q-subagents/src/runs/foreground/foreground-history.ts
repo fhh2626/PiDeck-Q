@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ForegroundResumeChild, ForegroundResumeRun, SubagentState } from "../../shared/types.ts";
+import type { ForegroundResumeChild, ForegroundResumeRun, ForegroundRunControl, SubagentState } from "../../shared/types.ts";
 import { DIRS } from "../../shared/types.ts";
 import { writePrivateAtomicJson } from "../../shared/atomic-json.ts";
 import { utf8Tail } from "../../shared/utf8.ts";
@@ -16,6 +16,8 @@ const MAX_RESUME_CONTRACT_BYTES = 64 * 1024;
 interface ForegroundHistoryIndex {
 	version: 1;
 	runs: ForegroundResumeRun[];
+	/** Only for summary lookup. Never expose a crashed host's launch as resumable. */
+	incomplete?: ForegroundResumeRun[];
 }
 
 function historyPath(resultsDir: string): string {
@@ -27,7 +29,7 @@ function boundedTail(value: string): string {
 }
 
 function compactChild(child: ForegroundResumeChild): ForegroundResumeChild {
-	const outputPath = child.artifactPaths?.outputPath ?? child.savedOutputPath;
+	const fileOnly = child.outputMode === "file-only" && child.savedOutputPath;
 	return {
 		agent: child.agent,
 		index: child.index,
@@ -48,7 +50,13 @@ function compactChild(child: ForegroundResumeChild): ForegroundResumeChild {
 		...(child.exitUnconfirmed ? { exitUnconfirmed: true } : {}),
 		...(child.exitCode !== undefined ? { exitCode: child.exitCode } : {}),
 		...(child.error ? { error: child.error } : {}),
-		...(!outputPath && child.finalOutput ? { finalOutput: boundedTail(child.finalOutput) } : {}),
+		// A delivery failure can outlive the artifact. Keep a bounded copy of the public answer,
+		// not a prompt, arbitrary output file, or a file-only body.
+		...(!fileOnly && typeof child.finalOutput === "string" && child.finalOutput ? { finalOutput: boundedTail(child.finalOutput) } : {}),
+		...(!fileOnly && typeof child.summaryBrief === "string" && child.summaryBrief ? { summaryBrief: boundedTail(child.summaryBrief) } : {}),
+		...(child.summaryTimedOut ? { summaryTimedOut: true } : {}),
+		...(child.summaryModelAllowed === true ? { summaryModelAllowed: true } : {}),
+		...(child.summaryModel ? { summaryModel: child.summaryModel } : {}),
 		...(child.outputState ? { outputState: child.outputState } : {}),
 		...(child.outputMode ? { outputMode: child.outputMode } : {}),
 		...(child.savedOutputPath ? { savedOutputPath: child.savedOutputPath } : {}),
@@ -108,7 +116,8 @@ function readIndex(resultsDir: string): ForegroundHistoryIndex {
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { version: HISTORY_VERSION, runs: [] };
 		const record = parsed as Partial<ForegroundHistoryIndex>;
 		if (record.version !== HISTORY_VERSION || !Array.isArray(record.runs)) return { version: HISTORY_VERSION, runs: [] };
-		return { version: HISTORY_VERSION, runs: record.runs.filter(isRestorableRun) };
+		return { version: HISTORY_VERSION, runs: record.runs.filter(isRestorableRun),
+			incomplete: Array.isArray(record.incomplete) ? record.incomplete.filter(isRestorableRun) : [] };
 	} catch {
 		return { version: HISTORY_VERSION, runs: [] };
 	}
@@ -151,6 +160,26 @@ export function hasUnconfirmedForegroundExit(state: SubagentState, child: Foregr
 	return false;
 }
 
+/** A thrown execution has no reliable terminal receipt. Keep only a diagnostic checkpoint,
+ * never a session file or a launch contract that could enable recovery as a writer. */
+export function rememberIncompleteSummary(state: SubagentState, control: ForegroundRunControl, reason: unknown): void {
+	if (!control.sessionId || !control.activeChildren?.size || state.foregroundRuns?.has(control.runId)) return;
+	const error = boundedTail(reason instanceof Error ? reason.message : String(reason));
+	state.incompleteSummaryRuns ??= new Map();
+	state.incompleteSummaryRuns.set(control.runId, {
+		runId: control.runId, sessionId: control.sessionId, cwd: control.cwd ?? state.baseCwd, updatedAt: Date.now(), mode: control.mode,
+		children: [...control.activeChildren.values()].map((child) => ({
+			agent: child.agent, index: child.index, status: "failed", exitUnconfirmed: true, error,
+			...(child.outputMode ? { outputMode: child.outputMode } : {}),
+			...(child.toolCount ? { toolCount: child.toolCount } : {}),
+			...(child.outputMode !== "file-only" && child.summaryProgress ? { finalOutput: child.summaryProgress } : {}),
+		})),
+	});
+	if (state.incompleteSummaryRuns.size > MAX_REMEMBERED_FOREGROUND_RUNS) {
+		state.incompleteSummaryRuns = new Map(sortAndBound([...state.incompleteSummaryRuns.values()], MAX_REMEMBERED_FOREGROUND_RUNS).map((row) => [row.runId, row]));
+	}
+}
+
 export function persistForegroundRunHistory(state: SubagentState, options: { resultsDir?: string; limit?: number } = {}): void {
 	const resultsDir = options.resultsDir ?? DIRS.results;
 	const limit = options.limit ?? MAX_REMEMBERED_FOREGROUND_RUNS;
@@ -161,13 +190,32 @@ export function persistForegroundRunHistory(state: SubagentState, options: { res
 		if (compact) merged.set(compact.runId, compact);
 	}
 	const runs = sortAndBound([...merged.values()], limit);
-	writePrivateAtomicJson(historyPath(resultsDir), { version: HISTORY_VERSION, runs });
+	// Persist only enough identity to locate a run-specific transcript, not an
+	// effective prompt, session lease, output body, or a reusable launch contract.
+	const incomplete = new Map(existing.incomplete?.map((run) => [run.runId, run]));
+	for (const control of state.foregroundControls.values()) {
+		if (!control.sessionId || !control.activeChildren?.size) continue;
+		incomplete.set(control.runId, {
+			runId: control.runId, sessionId: control.sessionId, mode: control.mode,
+			cwd: control.cwd ?? state.baseCwd, updatedAt: control.updatedAt,
+			children: [...control.activeChildren.values()].map(({ agent, index, outputMode }) => ({
+				agent, index, outputMode, status: "failed", exitUnconfirmed: true,
+			})),
+		});
+	}
+	for (const [id, record] of state.incompleteSummaryRuns ?? []) {
+		if (record.children.some((child) => child.error) && (!incomplete.has(id) || state.foregroundControls.has(id))) incomplete.set(id, record);
+	}
+	for (const id of merged.keys()) incomplete.delete(id);
+	writePrivateAtomicJson(historyPath(resultsDir), { version: HISTORY_VERSION, runs, incomplete: sortAndBound([...incomplete.values()], limit) });
 }
 
 export function restoreForegroundRunHistory(state: SubagentState, options: { resultsDir?: string; sessionId?: string | null; limit?: number } = {}): number {
 	const sessionId = options.sessionId ?? state.currentSessionId;
 	if (!sessionId) return 0;
 	const index = readIndex(options.resultsDir ?? DIRS.results);
+	const incomplete = sortAndBound((index.incomplete ?? []).filter((run) => run.sessionId === sessionId), options.limit ?? MAX_REMEMBERED_FOREGROUND_RUNS);
+	state.incompleteSummaryRuns = new Map(incomplete.map((run) => [run.runId, run]));
 	const runs = sortAndBound(index.runs.filter((run) => run.sessionId === sessionId), options.limit ?? MAX_REMEMBERED_FOREGROUND_RUNS);
 	state.foregroundRuns ??= new Map();
 	let restored = 0;

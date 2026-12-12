@@ -813,6 +813,10 @@ const runs = Object.freeze({
     if (options.ackTimeoutMs !== undefined && (!Number.isInteger(options.ackTimeoutMs) || options.ackTimeoutMs < 1)) throw new Error("runs.steer ackTimeoutMs must be a positive integer.");
     return hostCall("steer", { key, message: message.trim(), options }, { key, operation: "steer" });
   },
+  summary(key) {
+    if (typeof key !== "string" || !runKeyPattern.test(key)) throw new Error("runs.summary has an invalid key.");
+    return hostCall("summary", { key });
+  },
   status(keyOrRunId) { return hostCall("status", { keyOrRunId }); },
   ref: formatRef,
   refs(results) {
@@ -1193,6 +1197,8 @@ export interface RunWorkflowScriptOptions {
 	launch: (key: string, params: Record<string, unknown>, signal: AbortSignal, admission: { admitted: boolean; batch: boolean }) => Promise<WorkflowScriptChildResult>;
 	resolveResume?: (reference: WorkflowReceiptResumeReference | string, signal: AbortSignal, index?: number) => string | WorkflowResolvedResumeReference | Promise<string | WorkflowResolvedResumeReference>;
 	status: (keyOrRunId: string, signal: AbortSignal) => Promise<WorkflowScriptChildResult>;
+	/** Non-blocking, local-only snapshot of an already admitted child. */
+	summary?: (key: string, known: WorkflowScriptChildResult | undefined) => string;
 	steer?: (key: string, message: string, options: WorkflowSteerOptions, signal: AbortSignal) => Promise<WorkflowSteerResult>;
 	host?: (key: string, params: WorkflowHostCommandParams, signal: AbortSignal) => Promise<WorkflowHostCommandResult>;
 	onHostStep?: (hostStep: HostStepNode) => void;
@@ -2148,6 +2154,17 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 				return respond(Promise.resolve().then(() => options.state!.set(key, value)));
 			}
 
+			if (message.method === "summary") {
+				// Never resolve an arbitrary run id or await the launch promise: the caller
+				// may be observing a live child and still owns its eventual result.
+				const requestedKey = message.args.key;
+				return respond(Promise.resolve().then(() => {
+					const key = validateKey(requestedKey, "runs.summary");
+					if (!launches.has(key)) throw new Error(`runs.summary('${key}') requires a prior launch in this workflow.`);
+					if (!options.summary) throw new Error("Child summaries are unavailable in this host.");
+					return options.summary(key, children.get(key));
+				}));
+			}
 			if (message.method === "status") {
 				const keyOrRunId = message.args.keyOrRunId;
 				if (typeof keyOrRunId !== "string" || !keyOrRunId.trim()) return respond(Promise.reject(new Error("runs.status(keyOrRunId) requires a non-empty string.")));

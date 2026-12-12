@@ -195,7 +195,7 @@ function formatPermissionSystemSection(): string[] {
 
 function formatWorkflowScriptSection(): string[] {
 	return [
-		"- helpers: runs.run, runs.all, runs.steer, runs.status, runs.ref/refs, emit, console",
+		"- helpers: runs.run, runs.all, runs.steer, runs.status, runs.summary, runs.ref/refs, emit, console",
 		"- recovery: if runs.all is missing, reload or update pi-subagents; await Promise.all([runs.run(...)]) is also supported",
 	];
 }

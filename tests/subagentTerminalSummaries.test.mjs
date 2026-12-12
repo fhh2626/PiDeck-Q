@@ -1,11 +1,98 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import test from "node:test";
+import { agentDouble } from "./helpers/piExternalStubs.mjs";
 import { createFixture, loadSubagentResumeGraph, seedCompletedForegroundRun } from "./helpers/subagentResumeHarness.mjs";
 
 const graph = await loadSubagentResumeGraph({ realExecution: true });
 const { setChildSessionFactory } = await import("../resources/extensions/pideck-q-subagents/src/runs/shared/child-session.ts");
 const text = (result) => result.content.map((part) => part.text ?? "").join("\n");
+
+test("completed summaries never reroute evidence to a new provider with the same model id", async (t) => {
+	const fixture = createFixture(graph, "changed-provider");
+	const executor = graph.createSubagentExecutor(fixture.deps);
+	setChildSessionFactory({ async create() {
+		let listener;
+		const messages = [];
+		return {
+			messages, modelId: "original/model-a",
+			subscribe(callback) { listener = callback; return () => {}; },
+			async prompt() {
+				const message = { role: "assistant", provider: "original", model: "model-a", content: [{ type: "text", text: "ORIGINAL OUTPUT" }], stopReason: "stop", timestamp: Date.now() };
+				messages.push(message);
+				listener({ type: "message_end", message });
+			},
+			async abort() {}, async dispose() {},
+		};
+	}, async dispose() {} });
+	t.after(() => setChildSessionFactory(undefined));
+	const call = (params) => executor.executePublic("provider-query", params, new AbortController().signal, undefined, fixture.ctx);
+	const original = await call({ agent: "worker", task: "inspect", artifacts: false, output: false, acceptance: false });
+	assert.notEqual(original.isError, true, text(original));
+	const lookups = [];
+	fixture.ctx.modelRegistry.find = (provider, model) => { lookups.push(`${provider}/${model}`); return undefined; };
+	fixture.ctx.modelRegistry.getAvailable = () => [{ provider: "replacement", id: "model-a", api: "fixture" }];
+	const auth = [];
+	fixture.ctx.modelRegistry.getApiKey = async (model) => { auth.push(model.provider); return undefined; };
+	const report = await call({ action: "summary", id: original.details.runId, message: "Summarize" });
+	assert.match(text(report), /ORIGINAL OUTPUT/);
+	assert.deepEqual(auth, []);
+	assert.deepEqual(lookups, ["original/model-a"]);
+});
+
+test("live inference observes actual child progress and is canceled by a stop, never the reverse", { timeout: 8000 }, async (t) => {
+	const fixture = createFixture(graph, "live-inference");
+	const executor = graph.createSubagentExecutor(fixture.deps);
+	let release;
+	let announce;
+	const started = new Promise((resolve) => { announce = resolve; });
+	let observed;
+	const inferenceStarted = new Promise((resolve) => { observed = resolve; });
+	let childAborted = false;
+	let modelAborted = false;
+	fixture.ctx.modelRegistry.find = (provider, id) => ({ provider, id, api: "fixture" });
+	t.mock.method(agentDouble, "create", () => {
+		let done;
+		return {
+			state: { messages: [] },
+			prompt(prompt) { observed(prompt); return new Promise((resolve) => { done = resolve; }); },
+			abort() { modelAborted = true; done?.(); },
+		};
+	});
+	setChildSessionFactory({ async create() {
+		let listener;
+		const messages = [];
+		return {
+			messages, modelId: "fixture/child",
+			subscribe(callback) { listener = callback; return () => {}; },
+			async prompt() {
+				const message = { role: "assistant", content: [{ type: "text", text: "LIVE EVIDENCE" }], stopReason: "toolUse", timestamp: Date.now(), usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } };
+				messages.push(message);
+				listener({ type: "message_end", message });
+				listener({ type: "tool_execution_start", toolCallId: "a", toolName: "read", args: {} });
+				announce();
+				await new Promise((resolve) => { release = resolve; });
+			},
+			async abort() { childAborted = true; release?.(); }, async dispose() {},
+		};
+	}, async dispose() {} });
+	t.after(() => { release?.(); setChildSessionFactory(undefined); });
+	const call = (params) => executor.executePublic("live-query", params, new AbortController().signal, undefined, fixture.ctx);
+	const original = call({ agent: "worker", task: "inspect", artifacts: false, output: false, acceptance: false });
+	await started;
+	const [id] = fixture.state.foregroundControls.keys();
+	const query = call({ action: "summary", id, message: "Current progress" });
+	const prompt = await Promise.race([inferenceStarted, query.then(text)]);
+	assert.match(prompt, /Current progress/);
+	assert.match(prompt, /LIVE EVIDENCE/);
+	assert.equal(childAborted, false);
+	await call({ action: "interrupt", id });
+	await original;
+	const result = await query;
+	assert.equal(modelAborted, true);
+	assert.match(text(result), /LIVE EVIDENCE/);
+	assert.equal(agentDouble.create.mock.callCount(), 1);
+});
 
 for (const ending of ["success", "file-only", "timeout", "workflow-timeout", "unconfirmed-workflow-timeout", "stop", "unconfirmed-stop", "unconfirmed-agent-end", "observer-failure", "cancel-retry", "no-output", "launch-failure", "early-rejection"]) {
 	test(`public native ${ending} returns a terminal summary`, async (t) => {
@@ -70,6 +157,18 @@ for (const ending of ["success", "file-only", "timeout", "workflow-timeout", "un
 		}, owner.signal, ending === "observer-failure" ? (update) => {
 			if (update.details.progress?.[0]?.status === "failed") throw new Error("OBSERVER FAILURE");
 		} : undefined, fixture.ctx);
+		if (!workflow && ending !== "early-rejection") {
+			const attempts = launchCount;
+			const report = await executor.executePublic("retrieve", { action: "summary", id: result.details.runId }, new AbortController().signal, undefined, fixture.ctx);
+			assert.notEqual(report.isError, true, text(report));
+			if (ending === "file-only") {
+				assert.match(text(report), /saved\.md/);
+				assert.doesNotMatch(text(report), /NATIVE CHILD OUTPUT/);
+			} else if (ending === "launch-failure") assert.match(text(report), /OFFLINE LAUNCH FAILURE/);
+			else if (ending === "no-output" || ending === "cancel-retry") assert.match(text(report), /no execution records/i);
+			else assert.match(text(report), /NATIVE CHILD OUTPUT/);
+			assert.equal(launchCount, attempts);
+		}
 		if (success) {
 			assert.notEqual(result.isError, true, text(result));
 			if (ending === "file-only") {
