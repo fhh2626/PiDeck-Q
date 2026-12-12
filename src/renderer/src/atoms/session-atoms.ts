@@ -24,14 +24,9 @@ import {
 import { sameProjectSessionList } from "../utils/sessionRecordIdentity";
 import { clearStaleSessionModel, type SessionModelVersions } from "./session-model-references";
 import { recoverRuntimeWindowHistory, settleRuntimeAssistantShell } from "./timelineRuntimeRecovery";
+import { mountedSessionTimelineCountsAtom, retainSessionMessageCacheIds } from "./session-message-cache-retention";
 
-/**
- * 渲染层会话消息缓存上限（LRU）。
- * 6 → 8（2026-12 会话切换闪屏修复）：4 个分屏常驻 + 3 个预览 + 1 个切换缓冲；
- * 切回被淘汰的会话要重新走磁盘读取，大会话（几十 MB）会先闪骨架屏/起始页，
- * 放宽到 8 在内存可接受范围内减少淘汰频次；
- * 淘汰的会话切回时走激活分页（尾部 3 轮）重新拉取，成本可控。
- */
+/** 渲染层消息缓存预算。已挂载的会话优先占用名额，其余会话按 LRU 保留。 */
 export const SESSION_MESSAGE_CACHE_LIMIT = 8;
 
 export type SessionRuntimeViewState = {
@@ -729,7 +724,7 @@ export const cacheSessionMessagesAtom = atom(
       input.sessionId,
       ...get(sessionMessageLruAtom).filter((id) => id !== input.sessionId),
     ];
-    const retainedIds = lru.slice(0, SESSION_MESSAGE_CACHE_LIMIT);
+    const retainedIds = retainSessionMessageCacheIds(lru, get(mountedSessionTimelineCountsAtom), SESSION_MESSAGE_CACHE_LIMIT);
     for (const cachedSessionId of Object.keys(nextCache)) {
       if (!retainedIds.includes(cachedSessionId)) {
         delete nextCache[cachedSessionId];
@@ -778,7 +773,7 @@ export const touchSessionMessagesAtom = atom(null, (get, set, sessionId: string)
   set(sessionMessageLruAtom, [
     sessionId,
     ...get(sessionMessageLruAtom).filter((id) => id !== sessionId),
-  ].slice(0, SESSION_MESSAGE_CACHE_LIMIT));
+  ]);
 });
 
 /**

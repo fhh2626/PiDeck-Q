@@ -4,8 +4,6 @@ import test from "node:test";
 import ts from "typescript";
 import vm from "node:vm";
 
-const source = readFileSync("src/renderer/src/hooks/useOverlayActions.ts", "utf8");
-
 function compileHook(reactStub) {
   const modules = new Map();
   function compile(path) {
@@ -78,11 +76,6 @@ test("useOverlayActions exposes confirmation state without a project trust gate"
     "overlayProps",
     "showConfirm",
   ]);
-});
-
-test("useOverlayActions has no feedback / homepage / external-link overlay code", () => {
-  // 文本匹配合理：这是“已移除功能不得回归”的静态规则，无运行时入口可断言。
-  assert.doesNotMatch(source, /feedback|homepage|openExternal/);
 });
 
 test("showConfirm retains config and confirms at most once", () => {

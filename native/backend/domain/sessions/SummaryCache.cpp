@@ -109,6 +109,7 @@ void Cache::loadFromDiskLocked()
         if (value.isObject()) {
             SessionSummary summary;
             if (!summaryreader::fromJson(value.toObject(), &summary)) continue;
+            summary.piSessionId = record.value(QStringLiteral("piSessionId")).toString();
             entry.hasSummary = true;
             entry.summary = summary;
         } else if (!value.isNull()) {
@@ -255,6 +256,9 @@ QByteArray Cache::serializeLocked() const
         record.insert(QStringLiteral("value"), iterator->hasSummary
                                                    ? QJsonValue(summaryreader::toJson(iterator->summary))
                                                    : QJsonValue(QJsonValue::Null));
+        if (iterator->hasSummary && !iterator->summary.piSessionId.isEmpty()) {
+            record.insert(QStringLiteral("piSessionId"), iterator->summary.piSessionId);
+        }
         entries.insert(iterator.key(), record);
     }
     const QJsonObject root{

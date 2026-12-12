@@ -51,7 +51,7 @@ export interface RecoveryBriefEvidenceInput {
 	task: string;
 	agent?: string;
 	error?: string;
-	exitCode: number;
+	exitCode?: number;
 	timedOut?: boolean;
 	model?: string;
 	thinking?: string;
@@ -59,6 +59,7 @@ export interface RecoveryBriefEvidenceInput {
 	/** Existing child history before this run, including its task requests. */
 	priorMessages?: readonly RecoveryBriefMessage[];
 	recentTools?: readonly RecoveryBriefRecentTool[];
+	lastObservedTool?: string;
 	progressSummary?: { toolCount?: number; tokens?: number; durationMs?: number };
 	attemptedModels?: readonly string[];
 	sessionFile?: string;
@@ -310,9 +311,10 @@ function renderReferences(input: RecoveryBriefEvidenceInput): string {
 }
 
 function renderTermination(input: RecoveryBriefEvidenceInput): string {
-	const rows: string[] = [`- Exit code: ${input.exitCode}`];
+	const rows: string[] = [input.exitCode !== undefined ? `- Exit code: ${input.exitCode}` : "- No child exit code was reported."];
 	if (input.timedOut) rows.push("- The run hit its elapsed timeout.");
 	if (input.error) rows.push(`- Reported error: ${clip(input.error, 2_000).text}`);
+	if (input.lastObservedTool) rows.push(`- Last active tool: ${clip(input.lastObservedTool, 200).text}`);
 	if (input.attemptedModels && input.attemptedModels.length > 1) {
 		rows.push(`- Attempted models: ${input.attemptedModels.join(", ")}`);
 	}

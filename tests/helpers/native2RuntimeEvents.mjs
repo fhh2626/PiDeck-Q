@@ -139,14 +139,15 @@ export function toolEdgePatches(sse, sessionId) {
  */
 export async function startRuntimeBackend(
 	t,
-	{ projectPath, projectId, scenario = {}, settings = {}, env = {} },
+	{ projectPath, projectId, additionalProjects = [], scenario = {}, settings = {}, env = {}, securitySnapshot },
 ) {
 	let fake = null;
 	const session = await startBackendSession(t, {
-		projects: [{ id: projectId, path: projectPath }],
+		projects: [{ id: projectId, path: projectPath }, ...additionalProjects],
 		settings: { language: "en-US", ...settings },
 		prepare: (fixture) => {
 			fake = createFakePi(fixture, scenario);
+			if (securitySnapshot) writeFileSync(join(fixture.userData, "security-policy.json"), JSON.stringify(securitySnapshot));
 			return {
 				settings: { customPiPath: fake.shim },
 				env: { FAKE_PI_SCENARIO: fake.scenarioPath, FAKE_PI_LOG: fake.logPath, ...env },

@@ -9,18 +9,19 @@ const { Provider, createStore } = nodeRequire("jotai");
 const removed = { provider: "custom", modelId: "old/model" };
 const replacement = { provider: "custom", id: "replacement" };
 
-async function setup(host, getSettings) {
+async function setup(host, getSettings, listModels = async () => [{ provider: removed.provider, id: removed.modelId }, replacement], getModels = async () => ({ parsed: { providers: {} } })) {
 	const atoms = host.load("src/renderer/src/atoms/model-atoms.ts");
 	const store = createStore();
 	const created = [];
+	const launches = [];
 	const notices = [];
 	const { ProjectEmptyState } = host.load("src/renderer/src/components/session/ProjectEmptyState.tsx", {
 		stubs: {
 			"../../atoms": atoms,
 			"../../atoms/model-atoms": atoms,
 			"../../desktopApi": { desktopApi: {
-				config: { getSettings, getModels: async () => ({ parsed: { providers: {} } }) },
-				projects: { listModels: async () => [{ provider: removed.provider, id: removed.modelId }, replacement] },
+				config: { getSettings, getModels },
+				projects: { listModels },
 			} },
 			"../../i18n": { t: (key) => key },
 			"../../utils/notice": { showNotice: (message) => notices.push(message) },
@@ -32,13 +33,41 @@ async function setup(host, getSettings) {
 	});
 	const mounted = await host.mount(ProjectEmptyState, {
 		activeProject: { id: "project", path: "/project" },
-		onCreateAgent: (preferences) => created.push(preferences),
-		onCreateAnonymous: (preferences) => created.push(preferences),
+		onCreateAgent: (preferences) => { launches.push("draft"); created.push(preferences); },
+		onCreateAnonymous: (preferences) => { launches.push("anonymous"); created.push(preferences); },
 		onAddProject() {},
 	}, (node) => host.React.createElement(Provider, { store }, node));
 	const surface = () => nodes(mounted.result(), (node) => node.type === "EmptyState")[0].props;
-	return { atoms, store, mounted, created, notices, surface };
+	return { atoms, store, mounted, created, launches, notices, surface };
 }
+
+test("welcome actions use explicit Pi settings without consulting the fallback catalog", async () => {
+	await withHookHost(async (host) => {
+		let fallbackReads = 0;
+		const env = await setup(host, async () => ({ parsed: { defaultProvider: "custom", defaultModel: "old/model", defaultThinkingLevel: "high" } }),
+			undefined, async () => { fallbackReads++; return { parsed: {} }; });
+		const actions = nodes(env.surface().actions, (node) => node.type === "Button");
+		assert.equal(actions.length, 2);
+		for (const button of actions) await host.act(async () => button.props.onClick());
+		assert.equal(fallbackReads, 0);
+		assert.deepEqual(env.launches, ["draft", "anonymous"]);
+		for (const choice of env.created) {
+			assert.equal(choice.model.provider, "custom");
+			assert.equal(choice.model.modelId, "old/model");
+			assert.equal(choice.thinkingLevel, "high");
+		}
+	});
+});
+
+test("an unconfigured welcome page falls back to the first model, unlike an explicit deletion", async () => {
+	await withHookHost(async (host) => {
+		const env = await setup(host, async () => ({ parsed: {} }), undefined,
+			async () => ({ parsed: { providers: { custom: { models: [replacement, { id: "other" }] } } } }));
+		await host.act(async () => env.surface().onCreate());
+		assert.equal(env.created[0].model.provider, replacement.provider);
+		assert.equal(env.created[0].model.modelId, replacement.id);
+	});
+});
 
 test("a late empty-state default cannot restore a removed model or launch through the fallback action", async () => {
 	await withHookHost(async (host) => {
@@ -58,6 +87,49 @@ test("a late empty-state default cannot restore a removed model or launch throug
 		await host.act(async () => env.surface().onCreate());
 		assert.equal(env.created.length, 1);
 		assert.equal(env.created[0].model.modelId, replacement.id);
+	});
+});
+
+for (const provider of [undefined, removed.provider]) {
+	test(`mounted qualified default with provider ${provider} clears on deletion and permits manual selection`, async () => {
+		await withHookHost(async (host) => {
+			const env = await setup(host, async () => ({ parsed: { defaultProvider: provider, defaultModel: `${removed.provider}/${removed.modelId}` } }),
+				undefined, async () => ({ parsed: { providers: { custom: { models: [replacement] } } } }));
+			await host.act(async () => env.store.set(env.atoms.removedModelReferencesByScopeAtom, { native: [removed] }));
+			assert.equal(nodes(env.surface().footer, (node) => node.type === "button")[0].props.title, "app.model");
+			await host.act(async () => env.surface().onCreate());
+			assert.equal(env.created.length, 0);
+			await host.act(async () => nodes(env.surface().footer, (node) => node.type === "ModelPicker")[0].props.onPick(replacement));
+			await host.act(async () => env.surface().onCreate());
+			assert.equal(env.created[0].model.modelId, replacement.id);
+		});
+	});
+
+	test(`late qualified default with provider ${provider} cannot select a replacement after deletion`, async () => {
+		await withHookHost(async (host) => {
+			const pending = deferred();
+			let queries = 0;
+			const env = await setup(host, () => pending.promise, async () => { queries++; return [replacement]; },
+				async () => ({ parsed: { providers: { custom: { models: [replacement] } } } }));
+			await host.act(async () => env.store.set(env.atoms.removedModelReferencesByScopeAtom, { native: [removed] }));
+			await host.act(async () => pending.resolve({ parsed: { defaultProvider: provider, defaultModel: `${removed.provider}/${removed.modelId}` } }));
+			assert.equal(nodes(env.surface().footer, (node) => node.type === "button")[0].props.title, "app.model");
+			assert.equal(queries, 0);
+			await host.act(async () => env.surface().onCreate());
+			assert.equal(env.created.length, 0);
+		});
+	});
+}
+
+test("cleared main default skips discovery until the user opens the model picker", async () => {
+	await withHookHost(async (host) => {
+		let queries = 0;
+		const env = await setup(host, async () => ({ parsed: { defaultProvider: "", defaultModel: "" } }), async () => { queries++; return [replacement]; });
+		await host.act(async () => env.store.set(env.atoms.modelListRevisionAtom, 1));
+		assert.equal(queries, 0);
+		await host.act(async () => nodes(env.surface().footer, (node) => node.type === "button")[0].props.onClick());
+		assert.ok(queries > 0);
+		assert.equal(env.created.length, 0);
 	});
 });
 

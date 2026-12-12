@@ -177,6 +177,9 @@ export function ExtensionsTab(props: {
 				}),
 				8000,
 				"warning",
+				undefined,
+				undefined,
+				{ source: "settings.extension-conflict" },
 			);
 		}
 	}, [props.data.conflicts]);

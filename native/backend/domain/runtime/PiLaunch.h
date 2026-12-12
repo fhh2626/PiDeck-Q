@@ -45,6 +45,8 @@ struct Request {
      */
     QString wslExe;
     QString securitySnapshotPath;
+    /** Scope for the verified current session in the desktop security snapshot. */
+    QString securityRuntimeId;
     QString uiLocale;
     /** Automatic upstream compatibility flag, enabled after a successful version probe. */
     bool approveProjectResources = false;

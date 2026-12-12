@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { backendEnvFor, FakeHost, resolveBackendExecutable, rpc, spawnBackend, startBackendSession, stopBackendProcess, waitForRendererReady } from "./helpers/native2BackendHarness.mjs";
@@ -25,6 +25,16 @@ function writeOwnedSession(directory, projectPath, name, identity = runId, exten
 		{ type: "message", id: "r1", message: { role: "toolResult", toolName: "subagent", details: { mode: "single", runId: identity } } },
 	].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
 	return path;
+}
+
+/** Put a structured ownership claim beyond 64 MiB, without a final line break. */
+function appendLargeHistory(file, identity, blocks = 65) {
+	const row = JSON.stringify({ type: "message", message: { role: "user", content: "x".repeat(64 * 1024) } }) + "\r\n";
+	const block = row.repeat(16);
+	for (let i = 0; i < blocks; i++) appendFileSync(file, block);
+	appendFileSync(file, JSON.stringify({ type: "message", message: {
+		role: "toolResult", toolName: "subagent", details: { mode: "single", runId: identity },
+	} }));
 }
 
 async function fixture(t, trash = () => ({ result: { status: "trash-failed" } })) {
@@ -339,15 +349,95 @@ if (executable) {
 		assert.equal(readFileSync(peer, "utf8"), failure);
 		assert.equal(readFileSync(shared, "utf8"), "uncertain ownership");
 	});
-	test("oversized ownership file is rejected without deleting any data", async (t) => {
+	test("native trash handles a large parent with 122 children and artifacts on both sides of 64 MiB", async (t) => {
+		const moved = [];
+		const f = await fixture(t, ({ path }) => {
+			const name = basename(path);
+			renameSync(path, join(f.fixture.root, `trashed-${name}`));
+			moved.push(name);
+			return { result: null };
+		});
+		appendLargeHistory(f.file, "late-run", 97);
+		const children = join(f.fixture.sessions, "protected");
+		mkdirSync(children);
+		for (let i = 0; i < 122; i++) writeFileSync(join(children, `${i}.jsonl`), "{}\n");
+		const artifacts = join(f.fixture.sessions, "subagent-artifacts");
+		mkdirSync(artifacts);
+		for (const id of [runId, "late-run", "unrelated"]) writeFileSync(join(artifacts, `${id}_output.txt`), id);
+		const result = await f.invoke("sessions:catalog-delete", [f.id]);
+		assert.equal(result.payload.result, true, JSON.stringify(result.payload));
+		assert.deepEqual(moved.sort(), [`${runId}_output.txt`, "late-run_output.txt", "protected", "protected.jsonl"].sort());
+		assert.equal(readFileSync(join(artifacts, "unrelated_output.txt"), "utf8"), "unrelated");
+		assert.ok(existsSync(join(f.fixture.root, "trashed-protected", "121.jsonl")));
+	});
+	test("permanent deletion honors a peer claim beyond 64 MiB without skipping exclusive artifacts", async (t) => {
 		const f = await fixture(t);
 		const peer = join(f.fixture.sessions, "peer.jsonl");
-		writeFileSync(peer, "{}"); truncateSync(peer, 64 * 1024 * 1024 + 1);
-		const artifacts = join(f.fixture.sessions, "subagent-artifacts"); mkdirSync(artifacts);
-		const shared = join(artifacts, `${runId}_output.txt`); writeFileSync(shared, "keep");
+		appendLargeHistory(peer, runId);
+		appendFileSync(f.file, JSON.stringify({ type: "message", message: {
+			role: "toolResult", toolName: "subagent", details: { mode: "single", runId: "exclusive" },
+		} }));
+		const artifacts = join(f.fixture.sessions, "subagent-artifacts");
+		mkdirSync(artifacts);
+		const shared = join(artifacts, `${runId}_shared.txt`);
+		const exclusive = join(artifacts, "exclusive_output.txt");
+		writeFileSync(shared, "shared"); writeFileSync(exclusive, "exclusive");
 		const result = await f.invoke("sessions:catalog-delete", [f.id, { permanent: true }]);
-		assert.equal(result.payload.ok, false, JSON.stringify(result.payload));
-		assert.ok(existsSync(f.file)); assert.equal(readFileSync(shared, "utf8"), "keep");
+		assert.equal(result.payload.result, true, JSON.stringify(result.payload));
+		assert.equal(existsSync(f.file), false);
+		assert.equal(existsSync(exclusive), false);
+		assert.equal(readFileSync(shared, "utf8"), "shared");
+		assert.ok(existsSync(peer));
+	});
+	test("an initial UTF-8 BOM and blank first line do not hide the target's ownership", async (t) => {
+		const f = await fixture(t);
+		writeFileSync(f.file, "\uFEFF \t\r\n" + readFileSync(f.file, "utf8"));
+		const dir = join(f.fixture.sessions, "subagent-artifacts");
+		mkdirSync(dir);
+		const owned = join(dir, `${runId}_output.txt`);
+		writeFileSync(owned, "owned");
+		const result = await f.invoke("sessions:catalog-delete", [f.id, { permanent: true }]);
+		assert.equal(result.payload.result, true, JSON.stringify(result.payload));
+		assert.equal(existsSync(f.file), false);
+		assert.equal(existsSync(owned), false);
+	});
+	test("a large whitespace-only tail does not count as an oversized JSON record", async (t) => {
+		const f = await fixture(t);
+		const spaces = " ".repeat(1024 * 1024);
+		for (let i = 0; i < 65; i++) appendFileSync(f.file, spaces);
+		const artifacts = join(f.fixture.sessions, "subagent-artifacts");
+		mkdirSync(artifacts);
+		const owned = join(artifacts, `${runId}_output.txt`);
+		writeFileSync(owned, "owned");
+		const result = await f.invoke("sessions:catalog-delete", [f.id, { permanent: true }]);
+		assert.equal(result.payload.result, true, JSON.stringify(result.payload));
+		assert.equal(existsSync(f.file), false);
+		assert.equal(existsSync(owned), false);
+	});
+	for (const [extra, leading] of [[0, 0], [1, 0], [1, 64 * 1024]]) test(`valid ownership record at 64 MiB + ${extra} byte(s), ${leading} leading spaces`, async (t) => {
+		const f = await fixture(t);
+		const peer = join(f.fixture.sessions, "peer.jsonl");
+		// Pad inside a valid object so rejection cannot be caused by malformed JSON.
+		const block = " ".repeat(1024 * 1024);
+		writeFileSync(peer, block.slice(0, leading) + "{");
+		for (let i = 0; i < 63; i++) appendFileSync(peer, block);
+		appendFileSync(peer, block.slice(leading + 2 - extra) + "}");
+		const expectedBytes = 64 * 1024 * 1024 + extra;
+		assert.equal(statSync(peer).size, expectedBytes);
+		const artifacts = join(f.fixture.sessions, "subagent-artifacts"); mkdirSync(artifacts);
+		const owned = join(artifacts, `${runId}_output.txt`); writeFileSync(owned, "keep");
+		const result = await f.invoke("sessions:catalog-delete", [f.id, { permanent: true }]);
+		assert.equal(statSync(peer).size, expectedBytes);
+		if (extra === 0) {
+			assert.equal(result.payload.result, true, JSON.stringify(result.payload));
+			assert.equal(existsSync(f.file), false);
+			assert.equal(existsSync(owned), false);
+		} else {
+			assert.equal(result.payload.ok, false, JSON.stringify(result.payload));
+			assert.match(result.payload.error.message, /artifact ownership/);
+			assert.ok(existsSync(f.file));
+			assert.equal(readFileSync(owned, "utf8"), "keep");
+		}
 	});
 	test("malformed peer records cannot authorize deleting shared artifacts", async (t) => {
 		const f = await fixture(t);

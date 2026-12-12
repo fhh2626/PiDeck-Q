@@ -66,6 +66,8 @@ requests with `subagent_supervisor`, reply to the current id, and then use
 live workflow or create a replacement writer. Normal completions notify the
 parent. `bg_wait({ id, nonBlocking: true })` can also register a wake subscription.
 
+For a progress report or missing terminal summary, use `subagent({ action: "summary", id: "child-run-id" })` before retrying, even after a stop, timeout, or failure. Inside a workflow use `await runs.summary(key)` for a prior launch. Neither operation resumes or interrupts the child.
+
 Package agents appear in `subagent({ action: "list" })`. All executable profiles
 use native Pi sessions under the subagents extension's child environment and
 tool policy.

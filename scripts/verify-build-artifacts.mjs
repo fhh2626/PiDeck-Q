@@ -53,6 +53,14 @@ const WEBFETCH_FILES = [
 	"extensions/pideck-q-webfetch/dist/index.mjs",
 ];
 
+// Always required, even if staging omitted the entire extensions directory.
+const WEBSEARCH_FILES = [
+	"extensions/pideck-q-websearch.ts",
+	"extensions/pideck-q-websearch/extension-runtime.ts",
+	"extensions/pideck-q-websearch/fallback.ts",
+	"extensions/pideck-q-websearch/proxyFetch.mjs",
+];
+
 const WEBFETCH_ALLOWED_EXTERNALS = new Set([
 	"@earendil-works/pi-coding-agent",
 	"@earendil-works/pi-tui",
@@ -118,7 +126,8 @@ async function latestMtime(paths) {
 	return latest;
 }
 
-export async function verifyBuildArtifacts({ repoRoot = process.cwd(), outDir } = {}) {
+// Source comparison is mandatory at the pack gate, not for standalone stage inspection.
+export async function verifyBuildArtifacts({ repoRoot = process.cwd(), outDir, requireWebSearchBuildInputs = false } = {}) {
 	const root = resolve(repoRoot);
 	const output = resolve(outDir ?? join(root, "release", "win-unpacked"));
 	const errors = [];
@@ -192,6 +201,32 @@ export async function verifyBuildArtifacts({ repoRoot = process.cwd(), outDir } 
 			}
 			checked.push(path);
 		}
+	}
+	for (const file of WEBSEARCH_FILES) {
+		const path = join(output, "resources", file);
+		const info = await stat(path).catch((error) => {
+			if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+		});
+		if (!info || !info.isFile() || info.size === 0) {
+			errors.push(`${info ? "Empty or invalid websearch file" : "Missing packaged websearch file"}: ${relative(root, path)}`);
+			continue;
+		}
+		if (requireWebSearchBuildInputs) {
+			// xmake copies resources verbatim, including the generated transport bundle.
+			const input = join(root, "resources", file);
+			const source = await stat(input).catch((error) => {
+				if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+			});
+			if (!source || !source.isFile() || source.size === 0) {
+				errors.push(`${source ? "Empty or invalid websearch build input" : "Missing websearch build input"}: ${relative(root, input)}`);
+				continue;
+			}
+			if (info.size !== source.size || !(await readFile(path)).equals(await readFile(input))) {
+				errors.push(`Packaged websearch file differs from build input: ${relative(root, path)}`);
+				continue;
+			}
+		}
+		checked.push(path);
 	}
 	const entryPaths = Object.fromEntries(
 		Object.entries(EXPECTED_ENTRIES)

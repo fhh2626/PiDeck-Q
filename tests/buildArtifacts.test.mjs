@@ -8,6 +8,8 @@ import {
 	verifyBuildArtifacts as verifyArtifacts,
 } from "../scripts/verify-build-artifacts.mjs";
 
+import { WEBSEARCH_RUNTIME_FILES } from "./helpers/packagedExtensionFixture.mjs";
+
 // Fixtures use an explicit isolated stage, independent of the shipping default.
 function verifyBuildArtifacts(options) {
   return verifyArtifacts({ ...options, outDir: join(options.repoRoot, "out") });
@@ -61,7 +63,7 @@ test("an empty build output fails with all required native entry points", async 
 		await mkdir(join(repo, "out"));
 		const result = await verifyBuildArtifacts({ repoRoot: repo });
 		assert.equal(result.ok, false);
-		assert.equal(result.errors.length, 3);
+		assert.equal(result.errors.length, 3 + WEBSEARCH_RUNTIME_FILES.length);
 		assert.match(result.errors.join("\n"), /Missing C\+\+ sidecar/);
 		assert.match(result.errors.join("\n"), /renderer[/\\]index\.html/);
 		assert.match(result.errors.join("\n"), /renderer[/\\]web\.html/);
@@ -71,9 +73,10 @@ test("an empty build output fails with all required native entry points", async 
 test("a complete temporary build fixture passes entry, resource, and freshness checks", async () => {
 	await withTempRepo(async (repo) => {
 		await createBuildFixture(repo);
+		await putChangePromptFiles(repo);
 		const result = await verifyBuildArtifacts({ repoRoot: repo });
 		assert.equal(result.ok, true, result.errors.join("\n"));
-		assert.equal(result.checked.length, 7);
+		assert.equal(result.checked.length, 40);
 	});
 });
 
@@ -120,6 +123,7 @@ test("artifacts older than relevant source inputs are reported as stale", async 
 
 async function putChangePromptFiles(repo, { withUndici = true, withAcorn = true, withWebfetch = true } = {}) {
 	const base = join(repo, "out", "resources", "extensions");
+	for (const file of WEBSEARCH_RUNTIME_FILES) await put(join(base, file), "// websearch");
 	if (withUndici) {
 		await put(join(base, "node_modules", "undici", "package.json"), "{}");
 	}
@@ -182,7 +186,7 @@ test("a build with the full change-pi-prompt runtime set passes", async () => {
 		const result = await verifyBuildArtifacts({ repoRoot: repo });
 		assert.equal(result.ok, true, result.errors.join("\n"));
 		// Native backend, Qt dependency, renderer entries/assets and extension runtime files.
-		assert.equal(result.checked.length, 36, JSON.stringify(result.checked));
+		assert.equal(result.checked.length, 40, JSON.stringify(result.checked));
 	});
 });
 

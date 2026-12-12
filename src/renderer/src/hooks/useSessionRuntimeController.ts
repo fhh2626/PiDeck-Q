@@ -74,7 +74,7 @@ export interface UseSessionRuntimeControllerOptions {
   restartingAgentId: string | null;
   sessionDurationByAgent: Record<string, number>;
   activeProjectId: string | undefined;
-  showNotice: (message: string, duration?: number, kind?: "info" | "warning" | "error") => NoticeId | undefined;
+  showNotice: typeof import("../utils/notice").showNotice;
 }
 
 const idleSendState = { status: "idle" as const };
@@ -237,6 +237,9 @@ export function useSessionRuntimeController(
         ? Number.POSITIVE_INFINITY
         : notification.notifyType === "warning" ? 3000 : 1500,
       notification.notifyType,
+      undefined,
+      undefined,
+      { source: "extension.notification" },
     );
   }, [currentSessionId, currentSessionRuntimeUi, showNotice]);
 
@@ -257,7 +260,9 @@ export function useSessionRuntimeController(
       activeBackgroundKeys.add(key);
       if (!rememberBackgroundAsk(key)) continue;
       const title = sessionRecords[sessionId]?.title?.trim() || pendingAsk.request.title || t("ask.defaultTitle");
-      const noticeId = showNotice(t("ask.backgroundPending", { title }), Number.POSITIVE_INFINITY, "warning");
+      const noticeId = showNotice(t("ask.backgroundPending", { title }), Number.POSITIVE_INFINITY, "warning", undefined, undefined, {
+        source: "session.background-ask",
+      });
       if (noticeId !== undefined) backgroundAskNoticeIdMap.set(key, noticeId);
     }
 

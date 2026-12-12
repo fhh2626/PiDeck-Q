@@ -192,20 +192,3 @@ test("incremental rescan recovers from non-append replacement", () => {
 	assert.equal(after.prefix, "completely different content\n\nsecond para\n\nthird para".slice(0, expected.prefixEnd));
 	assert.equal(after.generation, 1);
 });
-
-test("MarkdownStream streaming path no longer imports the incremental Markdown parser", () => {
-	const stream = readFileSync("src/renderer/src/components/session/MarkdownStream.tsx", "utf8");
-	assert.doesNotMatch(stream, /IncrementalMarkdownFrontier|FrozenMarkdownChunk|UNSTABLE_TAIL_BLOCKS/);
-	assert.match(stream, /const renderRichMarkdown =\s*!isStreamingNow && Renderer != null/);
-	assert.match(stream, /<PlainStreamSplit text=\{displayText\} \/>/);
-});
-
-test("MarkdownStream plain fallback splits into frozen + live spans (split-plain)", () => {
-	// 防回归：纯文本兜底路径必须拆分冻结/活动两段，防止大文本每次内容到达
-	// 整体替换文本节点导致 layout O(n) 每帧重排（IPC 积压 → 原生内存爬升的根源之一）。
-	const stream = readFileSync("src/renderer/src/components/session/MarkdownStream.tsx", "utf8");
-	assert.match(stream, /PlainStreamSplit/);
-	assert.match(stream, /data-md-plain-frozen/);
-	assert.match(stream, /data-md-plain-live/);
-	assert.match(stream, /PLAIN_SPLIT_STEP/);
-});

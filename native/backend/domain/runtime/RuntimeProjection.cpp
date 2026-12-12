@@ -78,7 +78,7 @@ void Coordinator::loadProjection(AgentSession &session, std::function<void(bool)
     // A compaction/replacement requested after get_messages began needs a newer
     // snapshot even when it did not change a visible transcript row yet.
     if (load.inFlight) load.refreshAgain = true;
-    load.preserveHistory = preserveHistory;
+    load.preserveHistory = preserveHistory && !m_bindings.isReplacing({}, agentId);
     if (done) {
         // Coalesced callers can belong to different replacement generations. A fresh
         // snapshot satisfies only the identity which requested it, not superseded callers.
@@ -117,6 +117,10 @@ void Coordinator::tryLoadProjection(const QString &agentId)
         finishProjectionLoad(agentId, ticket);
         return;
     }
+    // If a parent read loses its binding during fork/clone, defer the retry until
+    // Pi proves the child identity or explicitly keeps the parent. An unbound read
+    // could otherwise apply either transcript while the switch is still in flight.
+    if (m_bindings.awaitingReplacementIdentity(session->tab().deckSessionId, agentId)) return;
     // Empty skeletons have no reliable pi identity. Keep their live UUID until the
     // message ends, then request a fresh authoritative snapshot. Content/last-row
     // guesses would confuse two replies containing the same image or thinking text.

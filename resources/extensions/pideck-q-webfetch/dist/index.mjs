@@ -20162,9 +20162,9 @@ function decodedBody(incoming, headers) {
   return Readable.toWeb(pipeline(incoming, ...codings.reverse().map((name) => decoders.get(name)()), () => {
   }));
 }
-async function requestViaSocks(url, proxy, { headers, signal } = {}) {
+async function requestViaSocks(url, proxy, { method = "GET", headers, body, signal } = {}, label = "WebFetch", idleTimeoutMs = SOCKS_TIMEOUT_MS) {
   signal?.throwIfAborted();
-  if (url.username || url.password) throw new TypeError("WebFetch URLs cannot contain credentials");
+  if (url.username || url.password) throw new TypeError(`${label} URLs cannot contain credentials`);
   const secure = url.protocol === "https:";
   const request = secure ? httpsRequest : httpRequest;
   const requestHeaders = new Headers(headers);
@@ -20178,6 +20178,7 @@ async function requestViaSocks(url, proxy, { headers, signal } = {}) {
       agent.createConnection = () => socket;
       const req = request(url, {
         agent,
+        method,
         headers: Object.fromEntries(requestHeaders),
         signal
       }, (incoming) => {
@@ -20187,7 +20188,7 @@ async function requestViaSocks(url, proxy, { headers, signal } = {}) {
           for (let i = 0; i < incoming.rawHeaders.length; i += 2) {
             responseHeaders.append(incoming.rawHeaders[i], incoming.rawHeaders[i + 1]);
           }
-          const noBody = NO_BODY_STATUSES.has(status);
+          const noBody = method === "HEAD" || NO_BODY_STATUSES.has(status);
           if (noBody) incoming.resume();
           resolve(new Response(noBody ? null : decodedBody(incoming, responseHeaders), {
             status,
@@ -20202,10 +20203,10 @@ async function requestViaSocks(url, proxy, { headers, signal } = {}) {
       req.once("error", reject);
       req.once("upgrade", (_incoming, upgraded) => {
         upgraded.destroy();
-        reject(Object.assign(new Error("WebFetch does not support HTTP protocol upgrades."), { code: "SOCKS_HTTP_UPGRADE_UNSUPPORTED" }));
+        reject(Object.assign(new Error(`${label} does not support HTTP protocol upgrades.`), { code: "SOCKS_HTTP_UPGRADE_UNSUPPORTED" }));
       });
-      req.setTimeout(SOCKS_TIMEOUT_MS, () => req.destroy(new Error("WebFetch request timed out")));
-      req.end();
+      req.setTimeout(idleTimeoutMs, () => req.destroy(new Error(`${label} request timed out`)));
+      req.end(body ?? void 0);
     });
   } catch (error) {
     socket?.destroy();
@@ -20214,8 +20215,13 @@ async function requestViaSocks(url, proxy, { headers, signal } = {}) {
       throw new Error(`${error.message} (${error.code})`);
     }
     const code = typeof error?.code === "string" && /^[A-Z][A-Z0-9_]*$/.test(error.code) ? ` (${error.code})` : "";
-    throw new Error(`WebFetch SOCKS5h request failed${code}. Check the proxy address, credentials, and connectivity.`);
+    throw new Error(`${label} SOCKS5h request failed${code}. Check the proxy address, credentials, and connectivity.`);
   }
+}
+function selectSocksProxy(url) {
+  if (bypassBareIpv6(url)) return "";
+  const proxy = getProxyForUrl(url);
+  return isSocks5h(proxy) ? proxy : "";
 }
 async function fetchForWebfetch(input, options = {}) {
   let url = new URL(input);
@@ -20223,8 +20229,8 @@ async function fetchForWebfetch(input, options = {}) {
   if (!canUseSocks) return fetch(url.href, options);
   for (let redirects = 0; ; redirects++) {
     if (url.protocol !== "http:" && url.protocol !== "https:") throw new TypeError("WebFetch requires an HTTP or HTTPS URL");
-    const proxy = getProxyForUrl(url);
-    const response = isSocks5h(proxy) && !bypassBareIpv6(url) ? await requestViaSocks(url, proxy, options) : await fetch(url.href, { ...options, redirect: "manual" });
+    const proxy = selectSocksProxy(url);
+    const response = proxy ? await requestViaSocks(url, proxy, options) : await fetch(url.href, { ...options, redirect: "manual" });
     const location = response.headers.get("location");
     if (!REDIRECT_STATUSES.has(response.status) || options.redirect === "manual") return response;
     if (options.redirect !== "error" && !location) return response;

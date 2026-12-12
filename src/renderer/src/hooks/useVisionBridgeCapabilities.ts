@@ -38,7 +38,7 @@ async function readConfig(): Promise<VisionBridgeConfig | null> {
  * - modelListRevisionAtom：主进程重取模型缓存（保存 models.json、切换 pi 运行时）。
  * 多个气泡同时挂载时用 atom 里的版本键占位去重，保证全应用只发一次请求。
  */
-export function useVisionBridgeCapabilities(): VisionBridgeCapabilities {
+export function useVisionBridgeCapabilities(enabled = true): VisionBridgeCapabilities {
 	const capabilities = useAtomValue(visionBridgeCapabilitiesAtom);
 	const configRevision = useAtomValue(visionConfigRevisionAtom);
 	const modelRevision = useAtomValue(modelListRevisionAtom);
@@ -51,6 +51,8 @@ export function useVisionBridgeCapabilities(): VisionBridgeCapabilities {
 	const loadKey = `${configRevision}:${modelRevision}:${scopeKey}`;
 
 	useEffect(() => {
+		// 未选择模型的输入框不触发模型查询，也不占用其他会话的共享加载键。
+		if (!enabled) return;
 		// store.get 是同步新读：并发挂载的其它气泡已经登记同一个版本键时直接跳过。
 		if (store.get(visionBridgeCapabilitiesAtom).loadKey === loadKey) return;
 		const seq = store.get(visionBridgeRequestSeqAtom) + 1;
@@ -69,7 +71,7 @@ export function useVisionBridgeCapabilities(): VisionBridgeCapabilities {
 				|| modelConfigurationScopeKey(store.get(modelConfigurationScopeAtom)) !== scopeKey) return;
 			store.set(visionBridgeCapabilitiesAtom, { ready: true, models, config, loadKey, modelScopeKey: scopeKey });
 		})();
-	}, [loadKey, configRevision, modelRevision, scopeKey, store]);
+	}, [enabled, loadKey, configRevision, modelRevision, scopeKey, store]);
 
 	return capabilities.modelScopeKey === scopeKey ? capabilities : { ...capabilities, ready: false };
 }

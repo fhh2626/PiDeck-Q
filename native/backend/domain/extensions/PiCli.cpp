@@ -49,7 +49,7 @@ QString resolveInPath(const QString &name, const QProcessEnvironment &environmen
 
 Result runOnce(const pilaunch::Cli &cli, const QStringList &arguments, int timeoutMs,
                const QString &workingDirectory = QString(),
-               qint64 maxOutputBytes = kMaxOutputBytes)
+               qint64 maxOutputBytes = kMaxOutputBytes, bool preserveInitialBom = false)
 {
     Result result;
     QProcess process;
@@ -89,6 +89,10 @@ Result runOnce(const pilaunch::Cli &cli, const QStringList &arguments, int timeo
     }
     stdoutBytes.append(process.readAllStandardOutput());
     result.stdoutText = QString::fromUtf8(stdoutBytes);
+    // fromUtf8 consumes the initial BOM. Restore it only for byte-counted file reads,
+    // so the round trip below still rejects malformed UTF-8 anywhere in the file.
+    if (preserveInitialBom && stdoutBytes.startsWith("\xef\xbb\xbf"))
+        result.stdoutText.prepend(QChar(0xfeff));
     // Keep ordinary command output behavior unchanged, while allowing callers
     // that use stdout as filesystem identity to reject a lossy filename spelling.
     result.stdoutLosslessUtf8 = result.stdoutText.toUtf8() == stdoutBytes;
@@ -158,7 +162,7 @@ Result runCommand(const QString &program, const QStringList &arguments, int time
     // A caller that reads a whole transcript (the WSL scan batch) needs the oracle's 64 MiB
     // per-file budget, which is larger than the default runner ceiling.
     const qint64 maxOutput = options.maxOutputBytes > 0 ? options.maxOutputBytes : kMaxOutputBytes;
-    Result result = runOnce(cli, arguments, timeoutMs, options.workingDirectory, maxOutput);
+    Result result = runOnce(cli, arguments, timeoutMs, options.workingDirectory, maxOutput, options.preserveInitialBom);
     return result;
 }
 

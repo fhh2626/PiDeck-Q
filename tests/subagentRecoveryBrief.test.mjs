@@ -204,8 +204,8 @@ test("the brief is generated only for abnormal terminations with real execution"
 	assert.equal(shouldGenerateRecoveryBrief({ ...base, aborted: true }), true, "parent cancellation must qualify");
 	assert.equal(
 		shouldGenerateRecoveryBrief({ ...base, messageCount: 0, toolCount: 0, turns: 0 }),
-		false,
-		"a prelaunch/no-work failure must not qualify",
+		true,
+		"a prelaunch/no-work failure still needs an evidence brief",
 	);
 });
 

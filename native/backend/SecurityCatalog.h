@@ -58,6 +58,10 @@ UpdateResult setSessionLevel(const QString &settingsPath, const QString &snapsho
                              const QString &agentDir, const QString &sessionId,
                              const QString &levelId);
 
+/** Set or remove (empty IDs) one verified runtime binding in the existing snapshot. */
+bool setRuntimeSession(const QString &snapshotPath, const QString &runtimeId,
+                       const QString &piSessionId, const QString &sessionId, QString *error);
+
 /** Rewrite the snapshot from the current configuration (called before an agent starts). */
 bool ensureSnapshot(const QString &settingsPath, const QString &snapshotPath, QString *error);
 

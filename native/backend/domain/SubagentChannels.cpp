@@ -50,9 +50,13 @@ void registerSubagentChannels(ChannelRegistry &registry, ChannelServices &servic
         try {
             const QJsonObject input = channels::argAt(args, 2).toObject();
             const QJsonObject model = input.value(QStringLiteral("model")).toObject();
+            // Older settings can store the full provider/model in modelId alone.
+            const QJsonObject selection{
+                {QStringLiteral("defaultProvider"), model.value(QStringLiteral("provider"))},
+                {QStringLiteral("defaultModel"), model.value(QStringLiteral("modelId"))},
+            };
             if (input.value(QStringLiteral("useOwnModel")).toBool()
-                && modelconfig::isRemoved(services, model.value(QStringLiteral("provider")).toString(),
-                                           model.value(QStringLiteral("modelId")).toString())) {
+                && !modelconfig::validateSettingsSelection(services, selection).valid) {
                 throw ChannelError(services.translate(QStringLiteral("subagents.modelRequired"), QJsonObject{}));
             }
             subagents::save(services.agentDir, path, scopeValue.toString(),

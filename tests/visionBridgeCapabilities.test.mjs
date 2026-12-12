@@ -70,6 +70,48 @@ async function resolveAll(host, modelCall, configCall, { models = MODELS_A, conf
 	});
 }
 
+test("a composer without a selected model skips vision discovery until a model is selected", async () => {
+	await withHookHost(async (host) => {
+		const { api, modelCalls, configCalls } = createDesktopApi();
+		const revisions = { config: atom(0), model: atom(0), scope: atom({ environment: "native" }) };
+		const store = createStore();
+		const useHook = loadHook(api, revisions);
+		const mounted = await host.mount(({ selected }) => useHook(selected), { selected: false }, (node) => host.React.createElement(Provider, { store }, node));
+		await host.act(async () => store.set(revisions.model, 1));
+		assert.equal(modelCalls.length, 0);
+		assert.equal(configCalls.length, 0);
+		await mounted.rerender({ selected: true });
+		assert.equal(modelCalls.length, 1);
+		await resolveAll(host, modelCalls[0], configCalls[0]);
+		assert.equal(mounted.result().ready, true);
+	});
+});
+
+test("text and historical messages do not restart model discovery after deletion, but a new image can", async () => {
+	await withHookHost(async (host) => {
+		const { api, modelCalls, configCalls } = createDesktopApi();
+		const revisions = { config: atom(0), model: atom(0), scope: atom({ environment: "native" }) };
+		const store = createStore();
+		const { useUserMessageVisionPoll } = host.load("src/renderer/src/hooks/useUserMessageVisionPoll.ts", { stubs: {
+			"../atoms/session-atoms": { sessionRecordsAtom: atom({}), sessionRuntimeByIdAtom: atom({}) },
+			"../desktopApi": { desktopApi: api },
+			"./useVisionBridgeCapabilities": { useVisionBridgeCapabilities: loadHook(api, revisions) },
+		} });
+		const now = Date.now();
+		const message = { timestamp: now, images: [{ data: "abc" }] };
+		const mounted = await host.mount(useUserMessageVisionPoll, { message: { timestamp: now }, inlineBlockCount: 0 },
+			(node) => host.React.createElement(Provider, { store }, node));
+		await host.act(async () => store.set(revisions.model, 1));
+		await mounted.rerender({ message: { ...message, timestamp: now - 60000 }, inlineBlockCount: 0 });
+		await mounted.rerender({ message, inlineBlockCount: 1 });
+		assert.equal(modelCalls.length, 0);
+		assert.equal(configCalls.length, 0);
+		await mounted.rerender({ message, inlineBlockCount: 0 });
+		assert.equal(modelCalls.length, 1);
+		assert.equal(configCalls.length, 1);
+	});
+});
+
 test("useVisionBridgeCapabilities loads models and config once and exposes them", async () => {
 	await withHookHost(async (host) => {
 		const { modelCalls, configCalls, mounted } = await setup(host);

@@ -4,7 +4,9 @@
 
 ## 职责范围
 
-扩展保留项目 `AGENTS.md`、技能、附加提示词，以及其他工具和扩展提供的说明。只有来源明确为 Pi builtin 的工具才获得相应的内置指南。自定义扩展即使注册 `read`、`write` 或 `bash` 等同名工具，也继续使用自己的说明。
+本扩展自带的提示词模板只写通用规则和 Pi 内置工具指南，不引用其他扩展才提供的工具、参数或工作流。扩展专属规则由各自的扩展注册，不应复制到本扩展的默认模板或随附的 Markdown 模板中。
+
+Pi 已加入基础提示词的扩展规则由本扩展原样保留，集中显示在 `Additional tool and extension guidance`。这一节中的规则仍归提供它们的扩展所有。仅启用本扩展时，本扩展不会补写这些规则。项目 `AGENTS.md`、技能和附加提示词也保持原样。自定义扩展即使注册 `read`、`write` 或 `bash` 等同名工具，也继续使用自己的说明。
 
 其他扩展通过 Pi 的 `systemPromptOptions.sections` 显式覆盖 `tools`、`rules` 或 `docs` 段落时，对应段落保持原样。子 Agent 的自定义 `docs` 段落也会保留。
 
@@ -36,9 +38,11 @@
 /change-pi-prompt preview
 ```
 
-`init` 只创建缺失的配置与 Markdown 模板，不覆盖已有内容。配置目录为 `<agentDir>/change-pi-prompt`。`reload` 验证完整的新配置后再替换当前配置，读取失败会继续使用上次有效配置。`preview` 只显示已转换的基础块，不保存项目或技能上下文。
+`init` 只创建缺失的配置与 Markdown 模板，不覆盖已有内容。配置目录为 `<agentDir>/change-pi-prompt`。`reload` 验证完整的新配置后再替换当前配置，读取失败会继续使用上次有效配置。`preview` 显示已转换的基础块，包括 Pi 传入的工具列表和保留的扩展规则，不包含项目或技能上下文。
 
 模板包含 `identity`、`execution`、`tools`、`read`、`edit`、`batchEdit`、`write`、`shell`、`validation`、`communication` 与 `environment`。
+
+默认 `communication` 包含长输出规则，不指定提问工具。旧版 `init` 生成且正文未修改的 `prompts/communication.md` 会在加载时采用新版默认内容，磁盘文件保持原样。自定义文件仍完整覆盖默认模板。如需在自定义配置中启用此规则，请把它加入覆盖文件后执行 `/change-pi-prompt reload`。
 
 默认配置如下。
 

@@ -16,6 +16,7 @@ const NATIVE_EVENT_RECONNECT_BASE_DELAY_MS = 1_000;
 const NATIVE_EVENT_RECONNECT_MAX_DELAY_MS = 30_000;
 /** EventSource.CLOSED；用字面量避免依赖运行环境上的静态常量。 */
 const EVENT_SOURCE_CLOSED = 2;
+const EVENT_SOURCE_CONNECTING = 0;
 const NATIVE_READ_RPC_TIMEOUT_MS = 60_000;
 const NATIVE_WINDOW_VISIBILITY_TIMEOUT_MS = 5_000;
 export const NATIVE_CLIPBOARD_SNAPSHOT_TIMEOUT_MS = 5_000;
@@ -130,6 +131,10 @@ export class NativeDesktopTransport implements DesktopRpcTransport {
 	private heartbeatRecoveryExpectedSeq: number | null = null;
 	/** 事件游标最近一次向前推进的时间（毫秒时间戳）；0 表示尚未收到过事件。 */
 	private lastEventProgressAt = 0;
+	/** Start of a reconnect that has not yet replayed through the ready marker. */
+	private replayAttemptStartedAt: number | null = null;
+	private replayReadyTimer: ReturnType<typeof setTimeout> | null = null;
+	private replayRetries = 0;
 	/** 自上次 eventChannelReady 以来建立过的 SSE 连接次数（含当前这一次）。 */
 	private connectAttemptsSinceReady = 0;
 	private eventChannelReportedUnhealthy = false;
@@ -148,6 +153,10 @@ export class NativeDesktopTransport implements DesktopRpcTransport {
 			if (this.readySettled) return;
 			this.readySettled = true;
 			this.readyTimer = null;
+			this.cancelClosedReconnect();
+			this.cancelReplayReadyDeadline();
+			this.replayAttemptStartedAt = null;
+			this.replayRetries = 0;
 			this.eventSource?.close();
 			this.eventSource = null;
 			this.rejectReady(new Error(
@@ -189,17 +198,54 @@ export class NativeDesktopTransport implements DesktopRpcTransport {
 		}
 		const eventSource = new EventSource(eventsUrl);
 		this.eventSource = eventSource;
-		eventSource.onmessage = (event) => this.handleEvent(event);
+		let awaitingAutomaticOpen = false;
+		eventSource.onmessage = (event) => {
+			if (this.eventSource === eventSource) this.handleEvent(event);
+		};
+		eventSource.onopen = () => {
+			if (this.eventSource !== eventSource || !awaitingAutomaticOpen) return;
+			awaitingAutomaticOpen = false;
+			// Allow the first reopened connection time to deliver data. HTTP open isn't ready,
+			// and subsequent errors/opens can't keep moving this episode's deadline.
+			this.replayAttemptStartedAt = Date.now();
+		};
 		eventSource.onerror = () => {
-			// EventSource performs its own retry. Record the failure so the bounded
-			// startup deadline rejects with a diagnostic instead of hanging forever.
+			if (this.eventSource !== eventSource) return;
 			if (!this.readySettled) this.eventSourceErrored = true;
-			// 非 200 响应等致命错误会让 EventSource 进入 CLOSED 且不再自动重试；
-			// 空闲时心跳也看不出序号落后，没人会重连，所以这里按退避自行重连。
-			if (eventSource.readyState === EVENT_SOURCE_CLOSED && this.eventSource === eventSource) {
+			if (eventSource.readyState === EVENT_SOURCE_CLOSED) {
+				this.cancelReplayReadyDeadline();
 				this.scheduleClosedReconnect();
+			} else if (eventSource.readyState === EVENT_SOURCE_CONNECTING && this.replayAttemptStartedAt === null) {
+				this.replayAttemptStartedAt = Date.now();
+				awaitingAutomaticOpen = true;
+				if (this.readySettled) this.scheduleReplayReadyDeadline();
 			}
 		};
+		if (this.readySettled) this.scheduleReplayReadyDeadline();
+	}
+
+	private replayGraceMs(): number {
+		// Restarting at the same cursor with the same budget can repeatedly truncate a
+		// valid large frame. Grow the budget across failed attempts, but cap any stall.
+		return Math.min(NATIVE_EVENT_PROGRESS_GRACE_MS * 2 ** this.replayRetries,
+			NATIVE_EVENT_RECONNECT_MAX_DELAY_MS);
+	}
+
+	private scheduleReplayReadyDeadline(): void {
+		this.cancelReplayReadyDeadline();
+		const budget = Math.max(NATIVE_EVENT_CHANNEL_READY_TIMEOUT_MS, this.replayGraceMs());
+		const check = (): void => {
+			const since = Math.max(this.lastEventProgressAt, this.replayAttemptStartedAt ?? 0);
+			const remaining = budget - (Date.now() - since);
+			if (remaining > 0) this.replayReadyTimer = setTimeout(check, remaining);
+			else this.reconnect();
+		};
+		this.replayReadyTimer = setTimeout(check, budget);
+	}
+
+	private cancelReplayReadyDeadline(): void {
+		if (this.replayReadyTimer !== null) clearTimeout(this.replayReadyTimer);
+		this.replayReadyTimer = null;
 	}
 
 	private scheduleClosedReconnect(): void {
@@ -221,6 +267,9 @@ export class NativeDesktopTransport implements DesktopRpcTransport {
 	}
 
 	private markEventChannelReady(): void {
+		this.cancelReplayReadyDeadline();
+		this.replayAttemptStartedAt = null;
+		this.replayRetries = 0;
 		this.connectAttemptsSinceReady = 0;
 		if (!this.eventChannelReportedUnhealthy) return;
 		this.eventChannelReportedUnhealthy = false;
@@ -368,8 +417,10 @@ export class NativeDesktopTransport implements DesktopRpcTransport {
 			const expectedSeq = this.heartbeatRecoveryExpectedSeq;
 			this.heartbeatRecoveryExpectedSeq = null;
 			if (expectedSeq === null || this.lastEventSeq >= expectedSeq) return;
-			// 游标仍在推进：SSE 在消化积压，继续观察；只有推进停滞才重连。
-			if (Date.now() - this.lastEventProgressAt < NATIVE_EVENT_PROGRESS_GRACE_MS) {
+			// A fresh replay may be receiving a large frame without advancing the cursor yet.
+			// Give it the same bounded grace as visible progress; heartbeats don't extend it.
+			const catchupSince = Math.max(this.lastEventProgressAt, this.replayAttemptStartedAt ?? 0);
+			if (Date.now() - catchupSince < this.replayGraceMs()) {
 				this.heartbeatRecoveryExpectedSeq = expectedSeq;
 				this.heartbeatRecoveryTimer = setTimeout(recheck, NATIVE_HEARTBEAT_CATCHUP_DELAY_MS);
 				return;
@@ -390,6 +441,8 @@ export class NativeDesktopTransport implements DesktopRpcTransport {
 		this.cancelHeartbeatRecovery();
 		this.eventSource?.close();
 		this.eventSource = null;
+		if (this.replayAttemptStartedAt !== null) this.replayRetries++;
+		this.replayAttemptStartedAt = Date.now();
 		this.connectEventSource();
 	}
 
@@ -460,6 +513,7 @@ export class NativeDesktopTransport implements DesktopRpcTransport {
 		if (!this.readySettled) this.settleReady();
 		this.cancelHeartbeatRecovery();
 		this.cancelClosedReconnect();
+		this.cancelReplayReadyDeadline();
 		this.eventSource?.close();
 		this.eventSource = null;
 		this.queuedEvents.length = 0;

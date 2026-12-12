@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { fetchForWebSearch } from "../resources/extensions/pideck-q-websearch/proxyFetch.mjs";
 import test from "node:test";
 import ts from "typescript";
 import vm from "node:vm";
@@ -16,6 +17,10 @@ function loadFallback() {
 	vm.runInNewContext(output, {
 		module,
 		exports: module.exports,
+		require(specifier) {
+			assert.equal(specifier, "./proxyFetch.mjs");
+			return { fetchForWebSearch };
+		},
 		console,
 		fetch,
 		Response,
@@ -115,6 +120,19 @@ test("Firecrawl keyless is last and sends no authorization header", async () => 
 	assert.equal(firecrawl.options.method, "POST");
 	assert.equal(new Headers(firecrawl.options.headers).has("authorization"), false);
 	assert.equal(JSON.parse(firecrawl.options.body).query, "firecrawl");
+});
+
+test("Firecrawl invalid JSON reports a controlled error without the response body", async () => {
+	const client = fallback.createSequentialWebSearchFallback(async (url) =>
+		new Response(url.startsWith("https://api.firecrawl.dev/") ? "synthetic-private-response" : "no results"));
+	const result = await client.search({
+		query: "q",
+		signal: new AbortController().signal,
+		primaryFailure: { ok: false, reason: "unsupported-api", message: "unsupported" },
+	});
+	assert.equal(result.reason, "fallback-failed");
+	assert.match(result.message, /Firecrawl Keyless: invalid JSON response/);
+	assert.doesNotMatch(result.message, /synthetic-private/);
 });
 
 test("sequential fallback stops immediately when cancelled", async () => {

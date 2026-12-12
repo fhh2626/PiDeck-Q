@@ -32,6 +32,28 @@ test('tagged default header transforms while context, skills, cwd and appended t
   assert.equal(run(result.systemPrompt).systemPrompt, result.systemPrompt);
 });
 
+test('an empty append stays equivalent to no append across repeated prompt builds', () => {
+  // Pi normalizes an absent APPEND_SYSTEM.md to an empty string on each turn.
+  const suffix = '\n\n<project_context>KEEP</project_context>\n\n<cwd>\n/project\n</cwd>';
+  const input = fixture({ suffix });
+  const expected = run(input);
+  assert.ok(expected.systemPrompt.endsWith(OWN_END + suffix));
+  assert.ok(!expected.systemPrompt.includes(docs));
+  for (let turn = 1; turn <= 100; turn++) {
+    const result = run(input, { options: { appendSystemPrompt: '' } });
+    assert.deepEqual(result, expected, `empty append on turn ${turn}`);
+  }
+});
+
+test('a truthy zero-length append does not trigger the ambiguous boundary fallback', () => {
+  // Node cannot reproduce Pi-Bolt 1.7.0's warm-up bug with a literal ''. A boxed
+  // string models its truthy branch and empty search text, not the host's type.
+  const input = fixture({ suffix: '\n\n<cwd>\n/project\n</cwd>' });
+  const result = run(input, { options: { appendSystemPrompt: Object('') } });
+  assert.ok(result.systemPrompt.includes(OWN_END), result.diagnostics.join('; '));
+  assert.deepEqual(result, run(input));
+});
+
 test('tagged header keeps unowned multiline CRLF guidance and unchanged documentation when enabled', () => {
   const extra = 'Extension-owned instruction\n  - nested continuation';
   const input = fixture({ guidance: [...rules, extra], suffix: '\n\n<cwd>\n/project\n</cwd>' }).replaceAll('\n', '\r\n');

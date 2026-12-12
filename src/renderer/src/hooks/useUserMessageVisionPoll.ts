@@ -6,6 +6,7 @@ import { sessionRecordsAtom, sessionRuntimeByIdAtom } from "../atoms/session-ato
 import { desktopApi } from "../desktopApi";
 import {
 	buildModelKey,
+	isVisionPollCandidate,
 	resolveModelImageSupport,
 	shouldPollVisionBridge,
 	shouldShowVisionConvertingHint,
@@ -51,10 +52,13 @@ export function useUserMessageVisionPoll(options: {
 	const sessionId = options.sessionId ?? "";
 	const { message, inlineBlockCount } = options;
 
-	const capabilities = useVisionBridgeCapabilities();
 	// 消息「新鲜度」按挂载时刻评估（而非每次渲染的 Date.now()）：
 	// 历史消息挂载时就已过期，而刚发出的消息即使能力快照晚到几秒仍应继续轮询。
 	const [mountedAt] = useState(() => Date.now());
+	const imageCount = message.images?.length ?? 0;
+	const capabilities = useVisionBridgeCapabilities(isVisionPollCandidate({
+		hasImages: imageCount > 0, hasInlineBlocks: inlineBlockCount > 0, sentAt: message.timestamp, now: mountedAt,
+	}));
 
 	// 只订阅模型标识字符串：运行中 state 对象每帧都会换身份，
 	// 直接订阅整个 runtime 会让所有历史用户气泡跟着流式输出重渲染。
@@ -85,7 +89,6 @@ export function useUserMessageVisionPoll(options: {
 		[runtimeModelKey, recordModelKey, capabilities.models],
 	);
 
-	const imageCount = message.images?.length ?? 0;
 	// 要不要去找事件（与模型能力无关，见 shouldPollVisionBridge 注释）
 	const eligible = useMemo(
 		() =>

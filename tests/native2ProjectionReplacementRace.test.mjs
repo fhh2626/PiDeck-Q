@@ -4,32 +4,16 @@ import { after, before, describe, test } from "node:test";
 import { backendTestAvailability, SseClient } from "./helpers/native2BackendHarness.mjs";
 import {
 	channelEvents, createSuiteProject, removeSuiteProject, runtimeEnvelopes,
-	sleep, startRuntimeBackend, waitFor,
+	slash, startRuntimeBackend, waitFor, writeSessionFile,
 } from "./helpers/native2RuntimeEvents.mjs";
 
 const availability = backendTestAvailability();
 const assistant = (text) => ({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" });
 const entryReply = { data: { entries: [], leafId: null } };
-const targetOf = (runtime) => ({ sessionId: runtime.sessionId, agentId: runtime.agentId, runtimeGeneration: runtime.runtimeGeneration });
 const commandCount = (session, name) => session.fake.commands().filter((event) => event.command === name).length;
 
-/** Release a reply held inside the test fixture, never a production runtime control path. */
 function releaseReply(session, gate) {
 	writeFileSync(`${session.fake.scenarioPath}.${gate}`, "released");
-}
-
-/** Poll public bindings so the test schedules races against a committed identity. */
-async function waitForGeneration(session, agentId, generation) {
-	const deadline = Date.now() + 10_000;
-	do {
-		const listed = await session.invoke("sessions:runtime-list", []);
-		assert.equal(listed.payload.ok, true, JSON.stringify(listed.payload));
-		const current = listed.payload.result.find((runtime) => runtime.agentId === agentId
-			&& runtime.runtimeGeneration === generation);
-		if (current) return current;
-		await sleep(20);
-	} while (Date.now() < deadline);
-	assert.fail(`runtime generation ${generation} was never committed`);
 }
 
 describe("native2 projection replacement races", { skip: availability.skip }, () => {
@@ -38,71 +22,86 @@ describe("native2 projection replacement races", { skip: availability.skip }, ()
 	before(() => { ({ root, projectPath } = createSuiteProject("pideck-projection-replacement-")); });
 	after(() => removeSuiteProject(root));
 
-	for (const commitsFirst of [true, false]) {
-		test(`newer replacement ${commitsFirst ? "commits before" : "commits after"} the pending entries reply`, { timeout: 25_000 }, async (t) => {
+	for (const identityFirst of [true, false]) {
+		test(`child identity is discovered ${identityFirst ? "before" : "after"} the old projection's entries reply`, { timeout: 25_000 }, async (t) => {
+			const projectId = `projection-replacement-${identityFirst}`;
+			const parentName = `replacement-${identityFirst}`;
+			const childName = `${parentName}.jsonl.clone`;
 			const session = await startRuntimeBackend(t, {
-				projectPath, projectId: `projection-replacement-${commitsFirst}`,
-				scenario: { responses: {
-					clone: [
-						{ data: { sessionId: "first-replacement" } },
-						{ data: { sessionId: "second-replacement" }, ...(commitsFirst ? {} : { replyGate: "second-clone" }) },
-					],
-					get_messages: [
-						{ data: { messages: [] } },
-						{ data: { messages: [assistant("superseded snapshot")] } },
-						{ data: { messages: [assistant(commitsFirst ? "current snapshot" : "uncommitted snapshot")] } },
-						{ data: { messages: [assistant("current snapshot")] } },
-					],
-					get_entries: [
-						entryReply,
-						{ ...entryReply, replyGate: "first-entries" },
-						{ ...entryReply, ...(commitsFirst ? {} : { replyGate: "uncommitted-entries" }) },
-						entryReply,
-					],
-				} },
+				projectPath, projectId,
+				scenario: {
+					turns: [{ events: [{ event: { type: "auto_compaction_end" } }, { event: { type: "agent_settled" } }] }],
+					responses: {
+						clone: { data: { sessionId: childName }, ...(identityFirst ? {} : { replyGate: "clone" }) },
+						get_messages: [
+							{ data: { messages: [assistant("parent snapshot")] } },
+							{ data: { messages: [assistant("superseded snapshot")] } },
+							{ data: { messages: [assistant("current snapshot")] } },
+						],
+						get_entries: [entryReply, { ...entryReply, replyGate: "old-entries", eventsBeforeReply: [{ type: "old_entries_reply" }] },
+							{ ...entryReply, replyGate: "child-entries" }],
+					},
+				},
 			});
-			const { record, target } = await session.activate(`replacement-${commitsFirst}`);
+			// A preexisting catalog destination must remain reserved during the read, even
+			// though new lazy destinations are no longer published until the read succeeds.
+			const childPath = writeSessionFile(session.fixture.sessions, projectPath, childName);
+			const { record, target } = await session.activate(parentName);
+			const rows = (await session.invoke("sessions:catalog-list", [projectId])).payload.result;
+			const child = rows.find((row) => slash(row.filePath) === slash(childPath));
+			assert.ok(child);
 			const sse = new SseClient(`${session.baseUrl}__pideck/events?token=${encodeURIComponent(session.token)}`);
 			await sse.connect(); t.after(() => sse.close());
+			// A settled parent may still have an auto-compaction refresh on the wire.
+			assert.equal((await session.prompt(record, "trigger compaction", "compaction")).payload.result.accepted, true);
+			await waitFor(() => commandCount(session, "get_entries") === 2, 10_000, "held parent entries");
+			await waitFor(() => channelEvents(sse, record.id, "agents:state").at(-1)?.status === "idle");
+			const replacing = session.invoke("sessions:runtime-clone", [target]);
+			await waitFor(() => commandCount(session, "clone") === 1, 10_000, "replacement RPC");
 
-			const first = session.invoke("sessions:runtime-clone", [target]);
-			await waitFor(() => commandCount(session, "get_entries") === 2, 10_000, "first held projection");
-			const firstBinding = await waitForGeneration(session, target.agentId, target.runtimeGeneration + 1);
-			const second = session.invoke("sessions:runtime-clone", [targetOf(firstBinding)]);
-			await waitFor(() => commandCount(session, "clone") === 2, 10_000, "second replacement RPC");
-
-			if (commitsFirst) {
-				await waitForGeneration(session, target.agentId, target.runtimeGeneration + 2);
-				releaseReply(session, "first-entries");
+			if (identityFirst) {
+				await waitFor(() => {
+					const rpc = session.fake.commands();
+					return rpc.slice(rpc.findIndex(({ command }) => command === "clone") + 1)
+						.some(({ command }) => command === "get_state");
+				}, 10_000, "child identity request");
+				releaseReply(session, "old-entries");
 			} else {
-				// B owns the reservation but has not committed. A's response must not
-				// fail B later or publish its obsolete snapshot into the reserved runtime.
-				releaseReply(session, "first-entries");
-				await waitFor(() => commandCount(session, "get_entries") === 3, 10_000, "unbound retry");
-				releaseReply(session, "second-clone");
-				await waitForGeneration(session, target.agentId, target.runtimeGeneration + 2);
-				releaseReply(session, "uncommitted-entries");
+				// Wait for the old reply on the fake's stdout before allowing Pi to ACK.
+				releaseReply(session, "old-entries");
+				await waitFor(() => session.fake.readLog().some(({ kind, event }) => kind === "event" && event.type === "old_entries_reply"));
+				assert.equal(commandCount(session, "get_messages"), 2, "no read during the unknown-identity interval");
+				releaseReply(session, "clone");
 			}
 
-			const [older, current] = await Promise.all([first, second]);
-			assert.equal(older.payload.ok, true, JSON.stringify(older.payload));
-			assert.equal(older.payload.result.ok, false, "the superseded replacement must not acknowledge stale success");
-			assert.equal(older.payload.result.error.code, "SESSION_RUNTIME_CHANGED");
-			assert.equal(current.payload.ok, true, JSON.stringify(current.payload));
-			assert.equal(current.payload.result.ok, true, "the current committed replacement must succeed");
-			assert.equal(current.payload.result.value.runtimeGeneration, target.runtimeGeneration + 2);
-			assert.equal(commandCount(session, "get_messages"), commitsFirst ? 3 : 4);
+			await waitFor(() => commandCount(session, "get_entries") === 3, 10_000, "held child entries");
+			assert.deepEqual((await session.invoke("sessions:runtime-list")).payload.result, []);
+			const childTarget = { sessionId: child.id, agentId: target.agentId, runtimeGeneration: target.runtimeGeneration + 1 };
+			assert.equal((await session.invoke("sessions:runtime-clone", [childTarget])).payload.result.ok, false);
+			assert.equal((await session.invoke("sessions:runtime-activate", [child.id])).payload.result.ok, false);
+			assert.equal((await session.prompt(child, "too early", "unready-prompt")).payload.result.accepted, false);
+			assert.equal(commandCount(session, "clone"), 1);
+			assert.equal(commandCount(session, "prompt"), 1);
+			releaseReply(session, "child-entries");
 
-			await waitFor(() => channelEvents(sse, record.id, "agents:message").some((payload) =>
-				payload.messages.some((row) => row.text === "current snapshot")));
-			const messages = runtimeEnvelopes(sse, record.id).filter((event) => event.sourceChannel === "agents:message");
-			assert.ok(messages.every((event) => event.payload.messages.every((row) =>
-				row.text !== "superseded snapshot" && row.text !== "uncommitted snapshot")));
-			assert.equal(messages.at(-1).runtimeGeneration, target.runtimeGeneration + 2);
-			const finalBinding = await waitForGeneration(session, target.agentId, target.runtimeGeneration + 2);
-			assert.equal(finalBinding.sessionId, current.payload.result.value.targetSessionId);
-			const state = await session.invoke("sessions:runtime-state", [targetOf(finalBinding)]);
-			assert.equal(state.payload.result.ok, true, "the successful replacement must remain addressable");
+			const replacement = (await replacing).payload.result;
+			assert.equal(replacement.ok, true, JSON.stringify(replacement));
+			assert.equal(replacement.value.targetSessionId, child.id);
+			assert.equal(replacement.value.agentId, childTarget.agentId);
+			assert.equal(replacement.value.runtimeGeneration, childTarget.runtimeGeneration);
+			assert.equal(commandCount(session, "get_messages"), 3);
+			await waitFor(() => channelEvents(sse, child.id, "agents:message").some(({ messages }) =>
+				messages.some(({ text }) => text === "current snapshot")));
+			for (const sessionId of [record.id, child.id]) {
+				const messages = runtimeEnvelopes(sse, sessionId).filter(({ sourceChannel }) => sourceChannel === "agents:message");
+				assert.ok(messages.every(({ payload }) => payload.messages.every(({ text }) => text !== "superseded snapshot")));
+				if (sessionId === child.id) {
+					assert.equal(messages.at(-1).runtimeGeneration, childTarget.runtimeGeneration);
+					assert.ok(messages.every(({ payload }) => payload.messages.every(({ text }) => text !== "parent snapshot")));
+				}
+			}
+			const state = await session.invoke("sessions:runtime-state", [childTarget]);
+			assert.equal(state.payload.result.ok, true, "the successful replacement remains addressable");
 		});
 	}
 });

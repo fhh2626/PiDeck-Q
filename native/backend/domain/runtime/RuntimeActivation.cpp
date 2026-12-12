@@ -108,6 +108,16 @@ void Coordinator::runActivation(const QString &sessionId, std::function<void(QJs
                                               QStringLiteral("Session runtime reconnect is already in progress"))));
             return;
         }
+    }
+
+    // Unknown destinations fence new writers, not a binding that already passed
+    // the replacement handshake. The per-session reservation in activate still wins.
+    if (replacementBlocksLaunch(entry)) {
+        done(errorResult(CommandError::of(errorcode::kRuntimeChanged,
+                                          QStringLiteral("Session runtime replacement is in progress"))));
+        return;
+    }
+    if (!existing.agentId.isEmpty()) {
         // A terminal process cannot be reused; drop the binding before creating a new one.
         m_bindings.unbind(existing.agentId);
         forgetAgent(existing.agentId);
@@ -237,6 +247,7 @@ void Coordinator::createAgent(const CatalogEntry &entry,
     request.sessionPath = entry.filePath;
     request.noSession = entry.noSession;
     request.securitySessionId = entry.id;
+    request.securityRuntimeId = agentId;
     request.securitySnapshotPath = m_deps.securitySnapshotPath;
     request.uiLocale = m_deps.uiLocale ? m_deps.uiLocale() : QString();
     request.wslExe = m_deps.services ? m_deps.services->wslExe : QString();
@@ -262,6 +273,10 @@ void Coordinator::createAgent(const CatalogEntry &entry,
         }
         if (m_shutdown || deletionBlocksEntry(actual)) {
             done(nullptr, QStringLiteral("Session deletion is in progress"));
+            return;
+        }
+        if (replacementBlocksLaunch(entry) || replacementBlocksLaunch(actual)) {
+            done(nullptr, QStringLiteral("Session runtime replacement is in progress"));
             return;
         }
         AgentSession::Options options;
@@ -298,6 +313,11 @@ void Coordinator::createAgent(const CatalogEntry &entry,
         raw->setEventSink([this, agentId](const QJsonObject &event) {
             AgentSession *current = agent(agentId);
             if (!current) return;
+            // Before Pi proves the new identity, events have no reliable owner.
+            // Once identified, let child events settle and invalidate stale projection
+            // reads as usual; the reservation still prevents publication to either UUID.
+            if (m_bindings.awaitingReplacementIdentity(current->tab().deckSessionId, agentId)
+                && event.value(QStringLiteral("type")) != QLatin1String("extension_ui_request")) return;
             // Raw observers (LAN web stream) see the event *before* the desktop projector:
             // `agent_start` hands out the next run generation and the projector's
             // `openStream()` advances the counter right after, exactly like the oracle's
@@ -349,10 +369,11 @@ void Coordinator::createAgent(const CatalogEntry &entry,
             // (auto-compaction, model refresh). Oracle `handleProcessExit` reconnects the
             // same agentId once instead of dropping the runtime; the flag keeps a genuinely
             // broken pi from restarting in a loop. Shutdown owns its own teardown.
-            if (!m_shutdown && current && code == 0 && !current->tab().sessionPath.isEmpty()
-                && !current->autoRestartAttempted()) {
+            const QString boundSession = m_bindings.sessionForAgent(agentId);
+            if (!m_shutdown && current && code == 0 && !boundSession.isEmpty()
+                && !current->tab().sessionPath.isEmpty() && !current->autoRestartAttempted()) {
                 current->setAutoRestartAttempted(true);
-                const QString sessionId = m_bindings.sessionForAgent(agentId);
+                const QString &sessionId = boundSession;
                 const Target target{sessionId, agentId, m_bindings.generationForSession(sessionId)};
                 current->tab().status = QStringLiteral("starting");
                 emitState();

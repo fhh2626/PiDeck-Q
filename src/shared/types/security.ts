@@ -222,8 +222,10 @@ export type SecurityPolicySnapshot = {
 	enabled: boolean;
 	defaultLevelId: string;
 	levels: SecurityLevelConfig[];
-	/** 会话级覆盖：会话文件路径 → 等级 id */
+	/** 会话级覆盖：目录会话 UUID → 等级 id */
 	sessionLevels: Record<string, string>;
+	/** 原生桌面验证的运行时身份；旧快照可以不包含。 */
+	runtimeSessions?: Record<string, { piSessionId: string; sessionId: string }>;
 };
 
 /** 扩展通过环境变量读取的键名 */

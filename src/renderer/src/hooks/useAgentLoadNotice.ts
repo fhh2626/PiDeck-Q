@@ -61,6 +61,7 @@ export function useAgentLoadNotice(
             onClick: () => undefined,
           },
         },
+        { source: "app.high-agent-count" },
       );
     };
     // 挂载先查一次（主进程可能已恢复运行时）；随后订阅运行时变化（启动/关闭 Agent 都会更新 atom）

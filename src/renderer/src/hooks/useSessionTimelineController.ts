@@ -521,7 +521,9 @@ function waitForHistoryMutationProjection(
 			}
 		};
 		const timer = setTimeout(() => {
-			showNotice(t("message.mutationHistoryRefreshFailed"), 5000, "warning");
+			showNotice(t("message.mutationHistoryRefreshFailed"), 5000, "warning", undefined, undefined, {
+				source: "session.mutation-history-refresh-timeout",
+			});
 			finish();
 		}, 5_000);
 		const unsubscribeEntry = store.sub(entryAtom, check);
@@ -617,7 +619,9 @@ async function rereadHistoryAfterMutation(
 		if (entry.history) {
 			store.set(clearSessionHistoryAtom, sessionId);
 		}
-		showNotice(t("message.mutationHistoryRefreshFailed"), 5000, "warning");
+		showNotice(t("message.mutationHistoryRefreshFailed"), 5000, "warning", undefined, undefined, {
+			source: "session.mutation-history-refresh-failed",
+		});
 	}
 }
 
@@ -1279,7 +1283,9 @@ export function useSessionTimelineController(options: {
 				if (latestLoadBySession.get(sessionId) !== sequence || ownerKeyRef.current !== ownerKey) return;
 				// This request made no insertion, so its scroll anchor cannot be reused.
 				if (loadMoreAnchorRef.current?.ownerKey === ownerKey) loadMoreAnchorRef.current = undefined;
-				showNotice(t("timeline.historyLoadFailed"), 5000, "warning");
+				showNotice(t("timeline.historyLoadFailed"), 5000, "warning", undefined, undefined, {
+					source: "session.history-load-failed",
+				});
 			})
 			.finally(() => {
 				if (latestLoadBySession.get(sessionId) === sequence) setIsLoadingMessagePage(false);

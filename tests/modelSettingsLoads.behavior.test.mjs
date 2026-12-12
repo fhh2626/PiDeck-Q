@@ -60,10 +60,11 @@ async function sharedSettingsEditor(host, env, kind, saveResult = async () => ({
 		selected: () => kind === "vision"
 			? mounted.result().draft.model
 			: subagentModel(mounted.result()).props.title.replace(/^custom\//, "").replace(/^subagents.pickModel$/, ""),
-		select: () => host.act(async () => {
-			if (kind === "vision") mounted.result().updateDraft({ provider: removedModel.provider, model: removedModel.modelId });
-			else nodes(mounted.result(), (node) => node.type === "CommandItem")[0].props.onSelect();
-		}),
+		select: async () => {
+			if (kind === "vision") return host.act(async () => mounted.result().updateDraft({ provider: removedModel.provider, model: removedModel.modelId }));
+			await host.act(async () => nodes(mounted.result(), (node) => node.type === "Popover")[0].props.onOpenChange(true));
+			await host.act(async () => nodes(mounted.result(), (node) => node.type === "CommandItem")[0].props.onSelect());
+		},
 		save: () => host.act(async () => {
 			if (kind === "vision") await mounted.result().save();
 			else saveButton(mounted.result()).props.onClick();
@@ -785,6 +786,22 @@ async function mountSubagents(host, env, subagents, listModels = async () => [])
 const subagentSnapshot = () => ({ global: { useOwnModel: true, preferDelegation: false, model: removedModel }, project: { useOwnModel: true, preferDelegation: true, model: removedModel } });
 const subagentModel = (tree) => nodes(tree, (node) => node.type === "Button" && typeof node.props.title === "string")[0];
 
+test("late providerless qualified subagent defaults cannot trigger discovery after deletion", async () => {
+	await withHookHost(async (host) => {
+		const env = setup(host);
+		const pending = deferred();
+		let queries = 0;
+		const mounted = await mountSubagents(host, env, { getSettings: () => pending.promise }, async () => { queries++; return []; });
+		await env.remove();
+		const draft = (provider) => ({ useOwnModel: true, preferDelegation: false, model: { provider: "", modelId: `${provider}/${removedModel.modelId}` } });
+		await host.act(async () => pending.resolve({ global: draft(removedModel.provider), project: draft("other") }));
+		assert.equal(subagentModel(mounted.result()).props.title, "subagents.pickModel");
+		assert.equal(queries, 0);
+		await host.act(async () => nodes(mounted.result(), (node) => node.type === "Button" && node.props.children === "subagents.scopeProject")[0].props.onClick());
+		assert.equal(subagentModel(mounted.result()).props.title, `other/${removedModel.modelId}`);
+	});
+});
+
 test("late subagent settings loads clear both scope defaults and keep the baseline clean", async () => {
 	await withHookHost(async (host) => {
 		const env = setup(host);
@@ -814,6 +831,46 @@ test("subagent deletion preserves unsaved delegation edits in both scopes", asyn
 		assert.equal(saveButton(mounted.result()).props.disabled, false);
 	});
 });
+
+test("cleared subagent default waits for the picker before listing models and never preselects a replacement", async () => {
+	await withHookHost(async (host) => {
+		const env = setup(host);
+		let queries = 0;
+		const mounted = await mountSubagents(host, env, { getSettings: async () => ({ global: { useOwnModel: true, preferDelegation: false } }) },
+			async () => { queries++; return [model("other")]; });
+		await env.revise();
+		assert.equal(queries, 0);
+		const picker = () => nodes(mounted.result(), (node) => node.type === "Popover")[0];
+		await host.act(async () => picker().props.onOpenChange(true));
+		assert.ok(queries > 0);
+		assert.equal(subagentModel(mounted.result()).props.title, "subagents.pickModel");
+		const toggle = () => nodes(mounted.result(), (node) => node.type === "Switch" && node.props["aria-label"] === "subagents.ownModel")[0];
+		await host.act(async () => toggle().props.onCheckedChange(false));
+		await host.act(async () => toggle().props.onCheckedChange(true));
+		assert.equal(subagentModel(mounted.result()).props.title, "subagents.pickModel");
+		await host.act(async () => nodes(mounted.result(), (node) => node.type === "CommandItem")[0].props.onSelect());
+		assert.match(subagentModel(mounted.result()).props.title, /other/);
+	});
+});
+
+for (const transition of ["reopen", "switch project"]) {
+	test(`subagent ${transition} does not look up models for a discarded draft`, async () => {
+		await withHookHost(async (host) => {
+			const env = setup(host);
+			let queries = 0;
+			const mounted = await mountSubagents(host, env, { getSettings: async () => ({ global: { useOwnModel: true, preferDelegation: false } }) },
+				async () => { queries++; return [model("other")]; });
+			await host.act(async () => nodes(mounted.result(), (node) => node.type === "Popover")[0].props.onOpenChange(true));
+			await host.act(async () => nodes(mounted.result(), (node) => node.type === "CommandItem")[0].props.onSelect());
+			assert.match(subagentModel(mounted.result()).props.title, /other/);
+			const before = queries;
+			if (transition === "reopen") await mounted.rerender({ open: false, projectId: "project", onClose() {} });
+			await mounted.rerender({ open: true, projectId: transition === "reopen" ? "project" : "second", onClose() {} });
+			assert.equal(subagentModel(mounted.result()).props.title, "subagents.pickModel");
+			assert.equal(queries, before);
+		});
+	});
+}
 
 test("late initial subagent model lists cannot overwrite a newer revision", async () => {
 	await withHookHost(async (host) => {

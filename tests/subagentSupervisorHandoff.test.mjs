@@ -4,6 +4,7 @@ import { createFixture, loadSubagentResumeGraph, resetDoubles, setRunSyncBehavio
 
 const graph = await loadSubagentResumeGraph();
 const { waitForSubagents } = await import("../resources/extensions/pideck-q-subagents/src/runs/background/subagent-wait.ts");
+const { deliverDeferredForegroundCompletions } = await import("../resources/extensions/pideck-q-subagents/src/runs/foreground/deferred-completion.ts");
 
 /** Event-bus boundary used by native supervisor and foreground execution in production. */
 function eventsFor() {
@@ -22,6 +23,8 @@ for (const resume of [false, true]) {
 		const fixture = createFixture(graph, `supervisor-${resume}`);
 		const bus = eventsFor();
 		fixture.deps.pi.events = bus;
+		const notices = [];
+		fixture.deps.pi.sendMessage = (message) => notices.push(message.content);
 		const sourceId = "0b2c80e6-4ca2-4025-9850-10cdfd000001";
 		if (resume) seedCompletedForegroundRun(fixture, { runId: sourceId });
 		const executor = graph.createSubagentExecutor(fixture.deps);
@@ -65,6 +68,8 @@ for (const resume of [false, true]) {
 				const status = await executor.executePublic("done-wf", { action: "status", id: result.details.runId }, new AbortController().signal, undefined, fixture.ctx);
 				if (text(status).includes("SECOND STAGE COMPLETE")) {
 					assert.equal(bus.listenerCount(), 0, "all handoff listeners must be cleaned up after terminal output");
+					assert.match(notices.join("\n"), /AUTHORITATIVE FIRST RESULT/);
+					assert.match(notices.join("\n"), /SECOND STAGE COMPLETE/);
 					return;
 				}
 				await pause(10);
@@ -77,13 +82,15 @@ for (const resume of [false, true]) {
 	});
 }
 
-for (const ending of ["timeout", "interrupt", "stop", "session-change"]) {
+for (const ending of ["timeout", "interrupt", "stop", "session-change", "intercom-delivered"]) {
 	test(`a handed-off workflow settles on ${ending} without launching a later stage or releasing a live child's ownership early`, { timeout: 10_000 }, async (t) => {
 		const fixture = createFixture(graph, ending);
 		const events = eventsFor();
 		fixture.deps.pi.events = events;
 		const notices = [];
 		fixture.deps.pi.sendMessage = (message, options) => notices.push({ message, options });
+		const delivered = [];
+		if (ending === "intercom-delivered") fixture.config.intercomBridge = { mode: "always", resultDelivery: true };
 		const executor = graph.createSubagentExecutor(fixture.deps);
 		let child;
 		resetDoubles();
@@ -118,8 +125,8 @@ for (const ending of ["timeout", "interrupt", "stop", "session-change"]) {
 			if (ending === "timeout") {
 				assert.equal(typeof expireWorkflow, "function");
 				expireWorkflow();
-			} else if (ending === "interrupt" || ending === "stop") {
-				const stopped = await executor.executePublic("interrupt-wf", { action: ending, id: initial.details.runId.slice(0, 12) }, new AbortController().signal, undefined, fixture.ctx);
+			} else if (ending === "interrupt" || ending === "stop" || ending === "intercom-delivered") {
+				const stopped = await executor.executePublic("interrupt-wf", { action: ending === "intercom-delivered" ? "stop" : ending, id: initial.details.runId.slice(0, 12) }, new AbortController().signal, undefined, fixture.ctx);
 				assert.notEqual(stopped.isError, true, text(stopped));
 			} else if (ending === "session-change") {
 				fixture.state.currentSessionId = "different-session";
@@ -133,6 +140,8 @@ for (const ending of ["timeout", "interrupt", "stop", "session-change"]) {
 			for (let i = 0; i < 100 && !run.result; i++) await pause(10);
 			assert.ok(run.result, "the root VM must settle at the grace deadline even without a child callback");
 			assert.match(text(run.result), /Child exits unconfirmed/);
+			assert.match(text(run.result), /final state unknown/i);
+			assert.match(text(run.result), /no .*progress.*recorded/i);
 			assert.ok(text(run.result).includes(child.runId));
 			assert.equal(run.result.details.workflowChildren.inventoryComplete, false);
 			if (ending === "stop" || ending === "interrupt") assert.equal(notices[0]?.options.triggerTurn, false);
@@ -143,17 +152,38 @@ for (const ending of ["timeout", "interrupt", "stop", "session-change"]) {
 			assert.equal(fixture.state.workflowControllers.has(initial.details.runId), false);
 			assert.equal(fixture.state.foregroundControls.has(child.runId), true, "root cancellation must not erase a child that has not confirmed exit");
 			// The authoritative child exit, not the parent handoff, remains the lifecycle/lease boundary.
-			await child.onDetachedExit(completedResult(fixture, { exitCode: 1, interrupted: true, error: "stopped", finalOutput: "STOPPED", recoveryBrief: { source: "fallback", text: "LATE CHILD BRIEF" } }));
+			if (ending === "intercom-delivered") t.after(events.on("subagent:result-intercom", (message) => {
+				delivered.push(message);
+				events.emit("subagent:result-intercom-delivery", { requestId: message.requestId, delivered: true });
+			}));
+			await child.onDetachedExit(completedResult(fixture, { exitCode: 1, ...(ending === "intercom-delivered" ? { stopped: true } : { interrupted: true }), error: "LATE CHILD ERROR", finalOutput: "LATE CHILD PARTIAL OUTPUT", recoveryBrief: { source: "fallback", text: "LATE CHILD BRIEF" } }));
 			await pause(20);
 			assert.equal(runSyncCalls.length, 1, "a late child completion must never replay a cancelled continuation");
-			if (ending === "session-change") assert.equal(notices.length, 0, "a late brief never crosses sessions");
-			else {
+			if (ending === "session-change") {
+				deliverDeferredForegroundCompletions(fixture.deps.pi, "different-session");
+				assert.equal(notices.length, 0, "a late brief never crosses sessions");
+				const ownerSessionId = fixture.ctx.sessionManager.getSessionFile();
+				fixture.state.currentSessionId = ownerSessionId;
+				deliverDeferredForegroundCompletions(fixture.deps.pi, ownerSessionId);
+				deliverDeferredForegroundCompletions(fixture.deps.pi, ownerSessionId);
 				const late = notices.filter(({ message }) => message.content.includes("LATE CHILD BRIEF"));
-				assert.equal(late.length, 1, "the parent receives the late brief once");
+				assert.equal(late.length, 1, "only the original session receives the authoritative terminal brief, once");
+				assert.match(late[0].message.content, /LATE CHILD PARTIAL OUTPUT/);
+				assert.ok(notices.every(({ options }) => options.triggerTurn === false));
+			} else {
+				const late = notices.filter(({ message }) => message.content.includes("LATE CHILD BRIEF"));
+				if (ending === "intercom-delivered") {
+					assert.equal(delivered.length, 1);
+					assert.match(delivered[0].message, /LATE CHILD BRIEF/);
+				}
+				assert.equal(late.length, 1, "the originating parent receives one summary even if an external listener ACKs");
 				assert.equal(late[0].options.triggerTurn, false);
+				assert.match(late[0].message.content, /LATE CHILD ERROR/);
+				assert.match(late[0].message.content, /LATE CHILD PARTIAL OUTPUT/);
 				const status = await executor.executePublic("late-status", { action: "status", id: initial.details.runId }, new AbortController().signal, undefined, fixture.ctx);
 				assert.doesNotMatch(text(status), /Child exits unconfirmed|exits are still unconfirmed/);
 				assert.match(text(status), /LATE CHILD BRIEF/);
+				assert.match(text(status), /LATE CHILD PARTIAL OUTPUT/);
 				assert.equal(status.isError, true, "the original workflow is still terminated");
 				assert.equal(status.details.workflowChildren.inventoryComplete, true);
 				assert.equal(status.details.workflow.receipt.entries.first.latestRunId, child.runId);

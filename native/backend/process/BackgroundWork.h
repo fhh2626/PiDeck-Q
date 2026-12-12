@@ -4,6 +4,7 @@
 #include <QString>
 
 #include <functional>
+#include <utility>
 
 /**
  * Off-thread execution for blocking domain work.
@@ -24,9 +25,8 @@
  *
  * Interactive file reads have a separate single worker. These tasks capture only a
  * value snapshot and use local filesystem objects; they never access mutable domain
- * stores. Thus a slow git/install/tree job cannot delay opening a small document,
- * while every mutation still uses the original FIFO. Both workers share shutdown's
- * stop phase and one drain deadline.
+ * stores. A separate startup probe worker keeps slow discovery out of both queues.
+ * All workers share shutdown's stop phase and one drain deadline.
  *
  * Exceptions thrown by the task (ChannelError included) are captured and reported as
  * `Outcome::ok == false`; they are never rethrown on the main thread, because that
@@ -46,8 +46,24 @@ void runBlocking(std::function<QJsonValue()> task, std::function<void(Outcome)> 
 /** Queue a self-contained file read; its task must capture values rather than mutable domain services. */
 void runInteractiveRead(std::function<QJsonValue()> task, std::function<void(Outcome)> continuation);
 
+namespace detail {
+bool submitStartupProbe(std::function<QJsonValue()> task, std::function<void(Outcome)> continuation);
+}
+
+/** Best-effort startup discovery: even callable construction or queue admission may fail. */
+template <typename Task, typename Continuation>
+bool runStartupProbe(Task &&task, Continuation &&continuation) noexcept
+{
+    try {
+        return detail::submitStartupProbe(std::forward<Task>(task),
+                                          std::forward<Continuation>(continuation));
+    } catch (...) {
+        return false;
+    }
+}
+
 /**
- * Stop both executors: refuse new work, drop bodies that are still queued, and let
+ * Stop all executors: refuse new work, drop bodies that are still queued, and let
  * each body in flight finish within one shared deadline (then join).
  *
  * Once this has been called the process is leaving: the event loop is about to stop and the

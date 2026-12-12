@@ -370,6 +370,8 @@ private:
     int bindSession(const QString &sessionId, const QString &agentId);
     /** Persist a reported file together with the namespace of the runtime that opened it. */
     void persistRuntimeIdentity(const QString &sessionId, const AgentSession &session);
+    void updateSecurityBinding(const QString &agentId, const QString &sessionId = {},
+                               const QString &piSessionId = {});
     /**
      * Commit a held replacement reservation (`Bindings::completeReplacement`) and drop the
      * target session's pending asks, exactly like `bindSession` does after a plain bind.
@@ -385,9 +387,13 @@ private:
     void runReplacement(const Target &target, const QString &command, const QJsonObject &params,
                         std::function<void(QJsonObject)> done);
     void refreshAfterReplacement(const Target &target, const QJsonObject &data,
+                                 const QJsonObject &identity,
                                  std::function<void(QJsonObject)> finish);
     /** Re-bind the original session/agent after a refused or failed replacement. */
     void restoreReplacement(const Target &target);
+    void discardFailedReplacement(const Target &target, const QString &originKey = {});
+    /** Guard launch admission while a stock fork/clone has not reported its destination. */
+    bool replacementBlocksLaunch(const CatalogEntry &entry) const;
     QString resolveProjectPath(const QString &projectId) const;
     QString normalizeSessionPath(const QString &path, const QString &projectPath) const;
 
@@ -566,6 +572,12 @@ private:
      */
     Qt::HANDLE m_ownerThreadId = nullptr;
     Bindings m_bindings;
+    struct UnidentifiedReplacement {
+        CatalogEntry scope;
+        QSet<QString> knownOrigins;
+    };
+    QHash<QString, UnidentifiedReplacement> m_unidentifiedReplacements;
+    QSet<QString> m_replacementOrigins;
     QHash<QString, CatalogEntry> m_deletingTrees;
     QHash<QString, deletionidentity::NativeLease> m_nativeDeletingTrees;
     /** Provisional admission becomes a known-path scoped lease after worker resolution. */

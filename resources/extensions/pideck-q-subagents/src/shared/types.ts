@@ -1251,6 +1251,8 @@ export interface SingleResult {
 	exitCode: number;
 	processSignal?: string | null;
 	timeoutRecovery?: TimeoutRecoverySummary;
+	/** The cancellation grace elapsed without a terminal acknowledgment from the child. */
+	exitUnconfirmed?: boolean;
 	detached?: boolean;
 	detachedReason?: string;
 	interrupted?: boolean;
@@ -1314,6 +1316,8 @@ export interface SingleResult {
 	 * file-only output semantics stay untouched.
 	 */
 	recoveryBrief?: RecoveryBrief;
+	/** Actual native session model, separate from the launch/resume model reference. */
+	summaryModel?: string;
 	children?: NestedRunSummary[];
 	watchdog?: ChildWatchdogProgress;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
@@ -1400,6 +1404,8 @@ export interface AgentCapabilityRow {
 
 export interface Details {
 	mode: SubagentResultMode | "management";
+	/** An admitted child threw before producing an authoritative result. */
+	incompleteBrief?: RecoveryBrief;
 	workflowReceiptPath?: string;
 	runId?: string;
 	/** Host tool-call id retained when it differs from the internal run id. */
@@ -2041,6 +2047,13 @@ export interface ForegroundResumeChild {
 	window?: number;
 	windowPeak?: number;
 	toolCount?: number;
+	/** Bounded child evidence for read-only retrieval, independent of notification delivery. */
+	summaryBrief?: string;
+	summaryTimedOut?: boolean;
+	summaryModelAllowed?: boolean;
+	summaryModel?: string;
+	/** No terminal acknowledgment was recorded; this child cannot be resumed safely. */
+	exitUnconfirmed?: boolean;
 	exitCode?: number;
 	error?: string;
 	finalOutput?: string;
@@ -2087,6 +2100,10 @@ export interface ForegroundResumeRun {
 }
 
 export interface ForegroundChildControl {
+	/** Bounded progress only, never the authored or effective prompt. */
+	summaryProgress?: string;
+	liveSummary?: () => ForegroundChildSessionControls["summary"];
+	outputMode?: OutputMode;
 	index: number;
 	agent: string;
 	/** Human-readable display name for the child's session, when derived at launch. */
@@ -2237,6 +2254,8 @@ export interface SubagentState {
 	/** Temporarily suppress dynamic widgets while Pi compacts the session. */
 	widgetsSuspended?: boolean;
 	foregroundRuns?: Map<string, ForegroundResumeRun>;
+	/** Non-resumable launch identities for summary recovery after a host restart. */
+	incompleteSummaryRuns?: Map<string, ForegroundResumeRun>;
 	foregroundControls: Map<string, ForegroundRunControl>;
 	lastForegroundControlId: string | null;
 	cleanupTimers: Map<string, ReturnType<typeof setTimeout>>;
@@ -2341,6 +2360,8 @@ export interface SubagentChildStatusEvent {
 
 /** Live controls for one in-process foreground child session. */
 export interface ForegroundChildSessionControls {
+	/** An optional, one-way cancellation scope for read-only model summaries. */
+	summary?: { model: string; signal: AbortSignal };
 	steer: (text: string) => Promise<void>;
 	followUp: (text: string) => Promise<void>;
 }
@@ -2354,6 +2375,8 @@ export interface RunSyncOptions {
 	childRuntime?: import("../runs/shared/child-runtime-config.ts").ChildRuntimeConfig;
 	/** Fires once the child session exists and can be steered. */
 	onChildSession?: (controls: ForegroundChildSessionControls) => void;
+	/** Only assistant and tool result text, never UI status or retry diagnostics. */
+	onSummaryOutput?: (text: string) => void;
 	/** Opt-in global permission rules; missing tools remain allowed. */
 	permissions?: import("../runs/shared/permissions.ts").PermissionConfig;
 	/** Session id of the direct parent session for permission-system ask forwarding. */
@@ -2744,7 +2767,7 @@ export const POLL_INTERVAL_MS = 250;
 export const WIDGET_ANIMATION_INTERVAL_MS = 1000;
 export const MAX_WIDGET_JOBS = 4;
 export const DEFAULT_SUBAGENT_MAX_DEPTH = 2;
-export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "status", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model"] as const;
+export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "status", "summary", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model"] as const;
 
 export const DEFAULT_FORK_PREAMBLE =
 	"You are a delegated subagent running from a fork of the parent session. " +

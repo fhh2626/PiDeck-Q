@@ -30,7 +30,11 @@ export function resolvePackStage({ repoRoot = process.cwd(), outDir, env = proce
 /** Verify the selected native package without a legacy backend mode. */
 export async function verifyPackStage(options = {}) {
 	const stage = resolvePackStage(options);
-	const result = await verifyBuildArtifacts({ repoRoot: stage.repoRoot, outDir: stage.outDir });
+	const result = await verifyBuildArtifacts({
+		repoRoot: stage.repoRoot,
+		outDir: stage.outDir,
+		requireWebSearchBuildInputs: true,
+	});
 	return { ...stage, ...result };
 }
 

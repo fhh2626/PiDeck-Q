@@ -253,6 +253,99 @@ test("a workflow that catches a failed child still surfaces its brief once", asy
 	assert.equal(text.includes(`- Output artifact: ${fixture.childSessionFile}`), false, "a child session is not an output artifact");
 });
 
+test("a workflow reports omitted successes once, preserves file-only, and bounds inline previews", async () => {
+	const fixture = createFixture(graph, "workflow-success-summary");
+	const executor = graph.createSubagentExecutor(fixture.deps);
+	resetDoubles();
+	setRunSyncBehavior(({ task, options }) => completedResult(fixture, task.startsWith("saved") ? {
+		outputMode: "file-only", savedOutputPath: options.outputPath, finalOutput: "DO NOT INLINE",
+	} : { finalOutput: task.startsWith("omitted") ? `OMITTED_RESULT ${"x".repeat(30_000)} NOT_IN_PREVIEW` : "SCRIPT_RETURNED_RESULT" }));
+	const result = await executor.executePublic("workflow-success-summary", {
+		workflowScript: 'const rows = await runs.all([{key:"returned",agent:"worker",task:"returned"},{key:"omitted",agent:"worker",task:"omitted"},{key:"saved",agent:"worker",task:"saved",output:"saved.md",outputMode:"file-only"}]); return { summary: rows[0].output };',
+	}, abortSignal(), undefined, fixture.ctx);
+	const text = textOf(result);
+	assert.notEqual(result.isError, true, text);
+	assert.equal(text.split("SCRIPT_RETURNED_RESULT").length, 2);
+	assert.match(text, /omitted[^\n]*\n+OMITTED_RESULT/);
+	assert.match(text, /preview truncated/i);
+	assert.doesNotMatch(text, /NOT_IN_PREVIEW|DO NOT INLINE/);
+	assert.match(text, /saved\.md/);
+});
+
+test("a workflow keeps inline output when a file-only save fails", async () => {
+	const fixture = createFixture(graph, "file-only-save-error");
+	const executor = graph.createSubagentExecutor(fixture.deps);
+	resetDoubles();
+	setRunSyncBehavior(() => completedResult(fixture, { outputMode: "file-only", outputSaveError: "EACCES", finalOutput: "UNSAVED CHILD OUTPUT" }));
+	const result = await executor.executePublic("file-only-save-error", {
+		workflowScript: 'await runs.run("probe", {agent:"worker",task:"inspect",output:"saved.md",outputMode:"file-only"}); return "done";',
+	}, abortSignal(), undefined, fixture.ctx);
+	assert.notEqual(result.isError, true, textOf(result));
+	assert.match(textOf(result), /UNSAVED CHILD OUTPUT/);
+});
+
+test("an external Intercom ACK does not remove the attached parent's summary", async () => {
+	const fixture = createFixture(graph, "direct-intercom-ack");
+	fixture.config.intercomBridge = { mode: "always", resultDelivery: true };
+	const handlers = new Map();
+	const external = [];
+	fixture.deps.pi.events = {
+		on(event, handler) { handlers.set(event, handler); return () => handlers.delete(event); },
+		emit(event, data) {
+			if (event === "subagent:result-intercom") {
+				external.push(data);
+				handlers.get("subagent:result-intercom-delivery")?.({ requestId: data.requestId, delivered: true });
+			}
+			handlers.get(event)?.(data);
+		},
+	};
+	const executor = graph.createSubagentExecutor(fixture.deps);
+	resetDoubles();
+	setRunSyncBehavior(() => failedResult(fixture));
+	const result = await executor.executePublic("direct-intercom-ack", { agent: "worker", task: "inspect" }, abortSignal(), undefined, fixture.ctx);
+	assert.equal(external.length, 1);
+	assert.match(textOf(result), /BRIEF_BODY/);
+});
+
+test("a workflow value with the same text does not hide the child's result", async () => {
+	const fixture = createFixture(graph, "workflow-value-not-a-child-result");
+	const executor = graph.createSubagentExecutor(fixture.deps);
+	resetDoubles();
+	setRunSyncBehavior(() => completedResult(fixture, { finalOutput: "ready" }));
+	const result = await executor.executePublic("workflow-value-not-a-child-result", {
+		workflowScript: 'await runs.run("probe", {agent:"worker",task:"inspect"}); return { state: "ready" };',
+	}, abortSignal(), undefined, fixture.ctx);
+	assert.match(textOf(result), /### Child 'probe'\nready/);
+});
+
+test("a rejected resume has a summary without inventing a new child run", async () => {
+	const fixture = createFixture(graph, "resume-preflight-summary");
+	seedCompletedForegroundRun(fixture, { runId: RUN_A });
+	const executor = graph.createSubagentExecutor(fixture.deps);
+	resetDoubles();
+	const result = await executor.executePublic("resume-preflight-summary", {
+		action: "resume", id: RUN_A, message: "continue", timeoutMs: 2_147_483_648,
+	}, abortSignal(), undefined, fixture.ctx);
+	assert.equal(result.isError, true);
+	assert.deepEqual(result.details.results, []);
+	assert.match(textOf(result), /Recovery Brief/);
+	assert.match(textOf(result), /no execution records were captured/i);
+});
+
+test("the workflow associates an identical returned conclusion with both children", async () => {
+	const fixture = createFixture(graph, "workflow-identical-summaries");
+	const executor = graph.createSubagentExecutor(fixture.deps);
+	resetDoubles();
+	setRunSyncBehavior(() => completedResult(fixture, { finalOutput: "SAME VERIFIED CONCLUSION" }));
+	const result = await executor.executePublic("workflow-identical-summaries", {
+		workflowScript: 'const [a] = await runs.all([{key:"a",agent:"worker",task:"first"},{key:"b",agent:"worker",task:"second"}]); return { key: a.key, output: a.output };',
+	}, abortSignal(), undefined, fixture.ctx);
+	const text = textOf(result);
+	assert.notEqual(result.isError, true, text);
+	assert.equal(text.split("SAME VERIFIED CONCLUSION").length - 1, 1);
+	assert.match(text, /### Child 'b'\nSame output as child 'a'/);
+});
+
 test("a workflow child keeps the brief in the aggregate result", async () => {
 	const fixture = createFixture(graph, "brief-workflow");
 	const executor = graph.createSubagentExecutor(fixture.deps);

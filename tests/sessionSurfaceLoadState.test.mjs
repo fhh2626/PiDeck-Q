@@ -24,6 +24,7 @@ const messageFingerprint = compile("src/shared/messageFingerprint.ts");
 const sessionAtoms = compile("src/renderer/src/atoms/session-atoms.ts", {
     "./session-model-references": loadTsCommonJs("src/renderer/src/atoms/session-model-references.ts"),
     "./timelineRuntimeRecovery": loadTsCommonJs("src/renderer/src/atoms/timelineRuntimeRecovery.ts"),
+    "./session-message-cache-retention": loadTsCommonJs("src/renderer/src/atoms/session-message-cache-retention.ts"),
   "../utils/agentRuntimeState": compile("src/renderer/src/utils/agentRuntimeState.ts"),
   "../utils/optimisticUserReconciliation": compile(
     "src/renderer/src/utils/optimisticUserReconciliation.ts",

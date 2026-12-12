@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, 
 import { join } from "node:path";
 import test from "node:test";
 import { nativeBuildPaths } from "./helpers/nativeBuildPaths.mjs";
-import { resolveBackendExecutable, startBackendSession } from "./helpers/native2BackendHarness.mjs";
+import { awaitBackendEvent, resolveBackendExecutable, startBackendSession } from "./helpers/native2BackendHarness.mjs";
 
 const launcher = nativeBuildPaths("PiDeck-FakeWsl").map((path) => join(process.cwd(), path)).find(existsSync);
 const runId = "11111111-2222-4333-8444-555555555555";
@@ -16,9 +16,10 @@ const linuxFile = `${linuxRoot}/protected.jsonl`;
 const wslRuntimeSkip = process.platform === "win32" ? false : "WSL runtime launch requires a Windows backend";
 
 /** A fake distribution backed exclusively by this test's temporary directory. */
-async function fixture(t, outsideRecord = false, foreignRecord = false, uppercaseTree = false, aliasTree = false, reverseAlias = false, otherUser = false, variant = "", language = "en-US") {
+async function fixture(t, outsideRecord = false, foreignRecord = false, uppercaseTree = false, aliasTree = false, reverseAlias = false, otherUser = false, variant = "", language = "en-US", backendArgs = []) {
   let home, sessions, log, scenarioPath;
   const f = await startBackendSession(t, {
+    backendArgs,
     settings: { language, wslEnabled: true, wslDistro: "Ubuntu", wslUser: "dev" },
     prepare: (fixture) => {
       const project = join(fixture.root, "project");
@@ -255,6 +256,47 @@ if (resolveBackendExecutable() && launcher) {
       assert.ok(existsSync(join(f.sessions, "peer.jsonl")));
     });
   }
+  for (const [bomTarget, blankLine] of [[true, false], [false, false], [false, true]]) {
+    test(`WSL ownership accepts a UTF-8 BOM in the ${bomTarget ? "target" : "peer"}${blankLine ? " with a blank first line" : ""} and preserves shared artifacts`, async (t) => {
+      const f = await fixture(t);
+      const file = join(f.sessions, "protected.jsonl");
+      const peer = join(f.sessions, "unrelated.jsonl");
+      const claim = (id) => JSON.stringify({ type: "message", message: {
+        role: "toolResult", toolName: "subagent", details: { mode: "single", runId: id },
+      } }) + "\n";
+      writeFileSync(file, (bomTarget ? "\uFEFF" : "") + readFileSync(file, "utf8") + claim("exclusive"));
+      const peerText = (bomTarget ? "" : "\uFEFF") + (blankLine ? " \t\r\n" : "") + readFileSync(peer, "utf8") + claim(runId);
+      writeFileSync(peer, peerText);
+      const dir = join(f.sessions, "subagent-artifacts");
+      mkdirSync(dir);
+      const shared = join(dir, `${runId}_output.txt`);
+      const exclusive = join(dir, "exclusive_output.txt");
+      writeFileSync(shared, "shared"); writeFileSync(exclusive, "owned");
+      const result = await f.invoke("sessions:catalog-delete", [f.id]);
+      assert.equal(result.payload.result, true, JSON.stringify(result.payload));
+      assert.equal(existsSync(file), false);
+      assert.equal(existsSync(exclusive), false);
+      assert.equal(readFileSync(shared, "utf8"), "shared");
+      assert.equal(readFileSync(peer, "utf8"), peerText);
+    });
+  }
+  test("WSL ownership rejects invalid UTF-8 after a BOM before moving any file", async (t) => {
+    const f = await fixture(t);
+    const peer = join(f.sessions, "unrelated.jsonl");
+    const bad = Buffer.concat([Buffer.from('\uFEFF{"type":"session","id":"'), Buffer.from([0xff]), Buffer.from('"}\n')]);
+    writeFileSync(peer, bad);
+    const dir = join(f.sessions, "subagent-artifacts");
+    mkdirSync(dir);
+    const shared = join(dir, `${runId}_output.txt`);
+    writeFileSync(shared, "keep");
+    const result = await f.invoke("sessions:catalog-delete", [f.id]);
+    assert.equal(result.payload.ok, false);
+    assert.match(result.payload.error.message, /artifact ownership/);
+    assert.ok(existsSync(join(f.sessions, "protected.jsonl")));
+    assert.equal(readFileSync(shared, "utf8"), "keep");
+    assert.deepEqual(readFileSync(peer), bad);
+    assert.equal(f.commands().some(isStorageMutation), false);
+  });
   test("failed peer companion listing cannot authorize deleting shared artifacts", async (t) => {
     const f = await fixture(t);
     writeFileSync(join(f.sessions, "peer.jsonl"), JSON.stringify({ type: "session", id: "peer" }) + "\n");
@@ -487,6 +529,31 @@ if (resolveBackendExecutable() && launcher) {
     assert.ok(restored.runtimeGeneration > target.runtimeGeneration);
     assert.equal((await f.invoke("sessions:runtime-state", [restored])).payload.result.ok, true);
   });
+  test("a WSL fork binds the Linux child path reported by get_state", { skip: wslRuntimeSkip }, async (t) => {
+    const f = await fixture(t);
+    const parentPath = `${linuxRoot}/unrelated.jsonl`;
+    const childPath = `${linuxRoot}/Unrelated.jsonl`;
+    f.patchScenario({ runtimePi: true, runtimeReportedPath: parentPath, runtimeReplacementPath: childPath });
+    const catalog = (await f.invoke("sessions:catalog-list", ["wsl-safe"])).payload.result;
+    const parent = catalog.find((row) => row.filePath === parentPath);
+    assert.ok(parent);
+    const activation = (await f.invoke("sessions:runtime-activate", [parent.id])).payload.result;
+    assert.equal(activation.ok, true, JSON.stringify(activation));
+    const fork = (await f.invoke("sessions:runtime-fork", [activation.value, "u1"])).payload.result;
+    assert.equal(fork.ok, true, JSON.stringify(fork));
+    assert.equal(fork.value.text, "edit in WSL");
+    assert.notEqual(fork.value.targetSessionId, parent.id);
+    const rows = (await f.invoke("sessions:catalog-list", ["wsl-safe"])).payload.result;
+    const child = rows.find((row) => row.id === fork.value.targetSessionId);
+    assert.equal(child?.filePath, childPath);
+    assert.equal(child.environment, parent.environment);
+    assert.equal(child.wslDistro, parent.wslDistro);
+    assert.equal(child.wslUser, parent.wslUser);
+    assert.ok(existsSync(join(f.sessions, "unrelated.jsonl")), "the parent file must remain untouched");
+    const runtimes = (await f.invoke("sessions:runtime-list", [])).payload.result;
+    assert.deepEqual(runtimes.map((r) => [r.sessionId, r.agentId, r.sessionPath]),
+      [[child.id, activation.value.agentId, childPath]]);
+  });
   test("a fileless WSL activation can finish while an unrelated deletion resolves identities", { skip: wslRuntimeSkip }, async (t) => {
     const f = await fixture(t);
     const created = await f.invoke("sessions:create-anonymous", [{ projectId: "wsl-safe", title: "In memory" }]);
@@ -631,10 +698,19 @@ if (resolveBackendExecutable() && launcher) {
     assert.ok(existsSync(join(f.sessions, "unrelated.jsonl")));
   });
   test("identity timeout releases WSL admission and leaves data intact for retry", async (t) => {
-    const f = await fixture(t, false, false, false, true);
-    f.patchScenario({ identityDelayMs: 13000 });
+    const deadline = 1500;
+    const f = await fixture(t, false, false, false, true, false, false, "", "en-US", [
+      `--test-wsl-identity-ms=${deadline}`,
+    ]);
+    f.patchScenario({ identityDelayMs: deadline * 2 });
+    const previous = f.commands().length;
+    const started = performance.now();
     const deletion = await f.invoke("sessions:catalog-delete", ["alias-parent"]);
+    assert.ok(f.commands().slice(previous).some(({ argv }) => argv.includes("pideck-delete-identities")));
+    assert.ok(performance.now() - started >= deadline * 0.9, "identity verification failed before the deadline");
     assert.equal(deletion.payload.ok, false);
+    assert.match(deletion.payload.error.message, /Unable to verify session deletion identity/);
+    assert.equal(f.commands().some(isStorageMutation), false);
     assert.ok(existsSync(join(f.sessions, "parent", "child.jsonl")));
     f.patchScenario({ identityDelayMs: 0 });
     const retry = await f.invoke("sessions:catalog-delete", ["alias-parent"]);
@@ -648,8 +724,7 @@ if (resolveBackendExecutable() && launcher) {
     await waitForCommand(f, previous, "pideck-delete-identities");
     const started = Date.now();
     f.host.emit("application.prepareQuit");
-    const result = await Promise.race([f.backend.exited, new Promise((resolve) => setTimeout(() => resolve(null), 3000))]);
-    assert.ok(result, "shutdown must not await all queued identity probes");
+    const result = await awaitBackendEvent(f.backend.exited, 3000, "shutdown must not await all queued identity probes");
     assert.equal(result.code, 0, JSON.stringify(result));
     assert.ok(Date.now() - started < 3000);
     assert.ok(existsSync(join(f.sessions, "parent", "child.jsonl")));

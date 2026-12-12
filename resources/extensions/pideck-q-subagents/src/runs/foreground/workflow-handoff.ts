@@ -146,7 +146,7 @@ export async function runForegroundWorkflowWithHandoff(input: {
 		unsubscribeSettled?.();
 		input.signal.removeEventListener("abort", onAbort);
 		if (input.state.workflowControllers?.get(input.runId) === controller) input.state.workflowControllers.delete(input.runId);
-		if (yielded && input.state.currentSessionId === input.sessionId) {
+		if (yielded) {
 			try { input.notify?.(run, controller.signal.aborted); } catch { /* A notification failure cannot discard the retained result. */ }
 		}
 		return result;

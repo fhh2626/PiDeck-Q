@@ -68,11 +68,12 @@ test("pideck-q-change-pi-prompt keeps its relative runtime files in extraResourc
 	}
 });
 
-test("pideck-q-websearch keeps its relative fallback module in extraResources", () => {
+test("pideck-q-websearch keeps its fallback and bundled transport in packaged resources", () => {
 	const xmake = readFileSync("xmake.lua", "utf8");
-	assert.match(xmake, /resources/);
-	assert.ok(existsSync(join("resources", "extensions", "pideck-q-websearch", "extension-runtime.ts")));
-	assert.ok(existsSync(join("resources", "extensions", "pideck-q-websearch", "fallback.ts")));
+	assert.match(xmake, /os\.cp\(path\.join\(os\.projectdir\(\), "resources", "\*"\)/);
+	for (const file of ["extension-runtime.ts", "fallback.ts", "proxyFetch.mjs"]) {
+		assert.ok(existsSync(join("resources", "extensions", "pideck-q-websearch", file)));
+	}
 });
 
 test("pideck-q-webfetch keeps its runtime files in extraResources", () => {

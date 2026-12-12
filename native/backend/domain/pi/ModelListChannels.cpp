@@ -30,12 +30,13 @@ void registerModelListChannels(ChannelRegistry &registry, ChannelServices &servi
 
 void publishModelList(ChannelServices &services, const QJsonObject &changes)
 {
-    // Re-probe off the main thread, then let views read the fresh cache. Configuration
-    // edits carry only removed/changed identities, never model definitions or secrets.
-    // Runtime-path changes keep the legacy empty payload for existing subscribers.
+    // A deletion must reach the UI before any slow Pi probe. Invalidate on the same
+    // serial worker as fetch(), then let the next actual picker request repopulate it.
+    const bool removed = !changes.value(QStringLiteral("removedModels")).toArray().isEmpty();
     background::runBlocking(
-        [&services]() -> QJsonValue {
-            modellist::refresh(services);
+        [&services, removed]() -> QJsonValue {
+            if (removed) modellist::invalidate();
+            else modellist::refresh(services);
             return QJsonValue(QJsonValue::Null);
         },
         [&services, changes](const background::Outcome &) {

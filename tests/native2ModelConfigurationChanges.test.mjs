@@ -61,6 +61,24 @@ test("saving a model edit refreshes the cached catalog without restarting the de
 	assert.equal(after[0].name, "New name");
 });
 
+test("cleared defaults leave new drafts empty without starting a Pi model lookup on deletion", { skip: !executable }, async (t) => {
+	const { invoke, sse, fake } = await start(t);
+	await invoke("projects:list-models");
+	const lookups = () => readFileSync(fake.logPath, "utf8").trim().split("\n").map(JSON.parse).filter((row) => row.command === "get_available_models").length;
+	const before = lookups();
+	assert.ok(before > 0);
+	const remaining = { provider: "custom", id: "remaining", name: "Remaining" };
+	writeFileSync(fake.scenarioPath, JSON.stringify({ models: [remaining] }));
+	const result = await invoke("config:save-models", [{ providers: { custom: { models: [{ ...config.providers.custom.models[0], id: remaining.id }] } } }]);
+	assert.equal(result.payload.result.valid, true);
+	await sse.waitFor("models:changed", 15000);
+	const draft = (await invoke("sessions:catalog-create-draft", [{ projectId: "project" }])).payload.result;
+	assert.deepEqual(draft.model, { provider: "", modelId: "" });
+	assert.equal((await invoke("subagents:get-settings", ["project"])).payload.result.global.model, undefined);
+	assert.equal(lookups(), before);
+	assert.deepEqual((await invoke("projects:list-models")).payload.result.map((item) => item.id), [remaining.id]);
+});
+
 test("deleting a model clears saved defaults and sessions, and refuses use until another model is selected", { skip: !executable }, async (t) => {
 	const { invoke, sse, configDir, projectDir } = await start(t);
 	const created = await invoke("sessions:catalog-create-draft", [{ projectId: "project", model }]);
@@ -326,6 +344,17 @@ test("re-adding a deleted model permits fresh catalog selections again", { skip:
 	assert.deepEqual(updated.model, model);
 	const sent = (await invoke("sessions:send-prompt", [{ sessionId: record.id, requestId: "restored-cold-model", message: "hello" }])).payload.result;
 	assert.equal(sent.accepted, true, JSON.stringify(sent));
+});
+
+test("a stale providerless qualified subagent choice cannot restore a deleted default", { skip: !executable }, async (t) => {
+	const { invoke, configDir } = await start(t);
+	assert.equal((await invoke("config:save-models", [{ providers: {} }])).payload.result.valid, true);
+	const save = async (provider) => (await invoke("subagents:save-settings", ["global", "project", {
+		useOwnModel: true, preferDelegation: true, model: { provider: "", modelId: `${provider}/${model.modelId}` },
+	}])).payload;
+	assert.equal((await save(model.provider)).ok, false);
+	assert.equal(JSON.parse(readFileSync(join(configDir, "settings.json"), "utf8")).subagents.defaultModel, "");
+	assert.equal((await save("other")).ok, true);
 });
 
 test("a stale subagent settings save cannot restore a deleted model", { skip: !executable }, async (t) => {

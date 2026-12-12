@@ -247,6 +247,7 @@ if (executable) {
 			assert.equal(spawn.env.PIDECK_UI_LANGUAGE, "en-US");
 			assert.equal(spawn.env.PIDECK_DESKTOP, "1");
 			assert.match(spawn.env.PIDECK_SESSION_ID, /^[0-9a-f-]{36}$/);
+			assert.equal(spawn.env.PIDECK_RUNTIME_SECURITY_ID, activated.payload.result.value.agentId);
 
 			// `wsl.exe` forwards only registered names: the inherited marker is gone, the
 			// PiDeck variables are appended in the oracle's order.
@@ -255,6 +256,7 @@ if (executable) {
 			assert.deepEqual(names, [
 				"KEEP_TOKEN",
 				"OTHER",
+				"PIDECK_RUNTIME_SECURITY_ID",
 				"PIDECK_SECURITY_CONFIG",
 				"PIDECK_SECURITY_GATE_EXTENSION",
 				"PIDECK_SESSION_ID",

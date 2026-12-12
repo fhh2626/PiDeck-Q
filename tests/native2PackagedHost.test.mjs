@@ -12,11 +12,11 @@
  * package that still needed Node, or a DLL `windeployqt` failed to deploy, fails here
  * instead of on a user's machine.
  *
- * Each test launches its own host with its own user data, WebView2 profile and
+ * Boot and PTY share a host. Each turn scenario gets its own user data, WebView2 profile and
  * `PIDECK_HOME`, so the real user profile, the installed app and `~/.pi` are never touched.
  */
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { after, describe, test } from "node:test";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -120,7 +120,23 @@ if (!available) {
 	});
 } else {
 	describe("native2 packaged host", () => {
-		test("the package ships no business Node and the real Qt host boots the real renderer", async (t) => {
+		describe("pristine packaged desktop", () => {
+			// Register both cases before name filtering. Start only if one of them runs.
+			const cleanup = [];
+			after(async () => {
+				for (const close of cleanup.reverse()) await close();
+			});
+			let host;
+			const desktop = () => host ??= withHost({ after: (close) => cleanup.push(close) });
+			test("the package ships no business Node and the real Qt host boots the real renderer", () => checkBoot(desktop));
+			test("the packaged sidecar runs a real PTY for the renderer that owns the session", async () => {
+				const { cdp, fixture } = await desktop();
+				await checkPty(cdp, fixture);
+			});
+		});
+
+		/** Inspect the pristine process tree before creating a terminal. */
+		async function checkBoot(desktop) {
 			const stage = packaged.stage;
 			// 1. The shared artifact definition must accept the stage for the cpp kind.
 			assert.match(verifyPackagedStage(stage), /verified/i);
@@ -139,7 +155,7 @@ if (!available) {
 			}
 			assert.ok(existsSync(join(stage, "sqldrivers", "qsqlite.dll")), "the QSQLITE driver must be staged");
 
-			const { cdp, launch } = await withHost(t);
+			const { cdp, launch } = await desktop();
 			const bootMs = Date.now() - launch.admittedAt;
 
 			// 3. Static bundle + bootstrap + token handling on the real WebView page. The
@@ -179,7 +195,7 @@ if (!available) {
 			console.log(
 				`METRICS stage=cpp bootMs=${bootMs} treeMemoryBytes=${memoryBytes} stageFiles=${facts.files} stageBytes=${facts.bytes}`,
 			);
-		});
+		}
 
 		test("a packaged turn renders thinking, text, a tool card and an interactive ask, then quits cleanly", async (t) => {
 			// This test clicks the renderer-owned close button, available in custom title bar mode.
@@ -354,8 +370,8 @@ if (!available) {
 			assert.match(rows[0].text, /Done with marker:after-stop\./);
 		});
 
-		test("the packaged sidecar runs a real PTY for the renderer that owns the session", async (t) => {
-			const { cdp, fixture } = await withHost(t);
+		/** Exercise the real shell through the authenticated renderer from the boot test. */
+		async function checkPty(cdp, fixture) {
 			const shells = await pageRpc(cdp, "terminal:shells");
 			assert.equal(shells.payload.ok, true, JSON.stringify(shells.payload));
 			const candidates = shells.payload.result ?? [];
@@ -385,6 +401,6 @@ if (!available) {
 			assert.equal(content.includes("pideck-pty"), true, `the PTY never executed the command (marker=${content})`);
 			const closed = await pageRpc(cdp, "terminal:close", [tab.id]);
 			assert.equal(closed.payload.ok, true, JSON.stringify(closed.payload));
-		});
+		}
 	});
 }

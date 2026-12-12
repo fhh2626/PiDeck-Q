@@ -48,6 +48,7 @@ import { chatContentWidthStyle } from "./chatContentWidth";
 import { useVirtualTimeline } from "../../hooks/useVirtualTimeline";
 import { useTimelinePresentationIdentities } from "../../hooks/useTimelinePresentationIdentities";
 import { useTimelineInteractionPins } from "../../hooks/useTimelineInteractionPins";
+import { useSessionTimelineCacheRetention } from "../../hooks/useSessionTimelineCacheRetention";
 import type { TimelineViewportAdapter } from "./timeline/TimelineViewportAdapter";
 import { TimelineMessageRow } from "./timeline/TimelineMessageRow";
 import { VirtualTimelineRows } from "./timeline/VirtualTimelineRows";
@@ -168,6 +169,7 @@ export type SessionMessageTimelineProps = TimelineInteractionProps & {
 
 export function SessionMessageTimeline(props: SessionMessageTimelineProps) {
   const sessionId = props.sessionId;
+  useSessionTimelineCacheRetention(sessionId);
   const session = useAtomValue(sessionRecordByIdAtomFamily(sessionId));
   const runtime = useAtomValue(sessionRuntimeBySessionIdAtomFamily(sessionId));
   const messageLoadStateSelector = useMemo(

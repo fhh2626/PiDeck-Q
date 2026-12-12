@@ -36,10 +36,10 @@ const EXT = "../../resources/extensions/pideck-q-subagents/src";
 let loadedGraph;
 
 /** Load the real subagent-executor graph once. Subsequent calls return the same modules. */
-export async function loadSubagentResumeGraph() {
+export async function loadSubagentResumeGraph(options) {
 	if (loadedGraph) return loadedGraph;
 	const { installSubagentGraphLoader } = await import("./subagentGraphLoader.mjs");
-	installSubagentGraphLoader();
+	installSubagentGraphLoader(options);
 	const [executor, config, lease, types, fanout, missions, nested] = await Promise.all([
 		import(`${EXT}/runs/foreground/subagent-executor.ts`),
 		import(`${EXT}/extension/config.ts`),

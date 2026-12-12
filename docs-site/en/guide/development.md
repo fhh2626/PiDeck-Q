@@ -60,11 +60,11 @@ Xmake and `scripts/stage-extension-dependencies.mjs` stage Qt, the renderer, ext
 
 ## Publish a Windows ZIP with GitHub Actions
 
-Once the workflow is on the default branch (`main`), open **Actions → Release Windows ZIP → Run workflow**. Leave `publish` unchecked to build a preview on `main` or on `native2` if it contains the workflow. The ZIP appears under the run's Artifacts without creating a tag or release.
+Pushes and merges never start this workflow. Open **Actions → Release Windows ZIP → Run workflow**, choose `main`, keep `publish` checked by default and click **Run workflow** once. No manual download, digest entry or approval is needed. Check `prerelease` for a prerelease. Leave `release_notes` empty for a commit summary. GitHub also appends generated notes.
 
-A preview runs `npm test` and then `npm run pack`. It takes the base version from the selected commit's `package.json`. If a tag or release already uses that version, it adds the next rebuild number, such as `0.5.1.1` after `0.5.1`. The suffix applies to the tag, `PiDeck-Q-<version>-win.zip`, and the native build version. The committed manifest and lockfile stay unchanged. To verify the package, extract it and run `PiDeck-Q.exe` on a Windows machine with WebView2 Runtime and the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
+The workflow reads the version from `package.json`, runs `npm test` and `npm run pack`, and creates and tests `PiDeck-Q-<version>-win.zip`. The publish job verifies this run's ZIP version, SHA-256 and `main` commit before creating the tag and publishing the release with the ZIP attached. Failed checks, occupied versions and an advanced branch stop publication. Stable releases also stop if a newer stable version exists, so Latest cannot move backwards. Check for a leftover tag or draft before retrying a failed upload.
 
-To publish, dispatch from `main`, enable `publish`, enter `preview_run_id`, the tested ZIP's `zip_sha256` (shown in the preview summary), and `release_notes`. Enable `prerelease` if appropriate. The publish job verifies and uploads that exact ZIP without rebuilding. If `main` has advanced or the tag is taken, build and test a fresh preview. A failed upload may leave the reserved tag, and GitHub CLI may remove its draft. Inspect the release before retrying. Configure repository rules to block updates or deletion of published version tags.
+Uncheck `publish` for a preview. `native2` always builds a preview only. Only previews may add a rebuild number such as `0.5.1.1` for an occupied version. API callers should replace the old two-run `preview_run_id` and `zip_sha256` inputs with a single dispatch.
 
 ## Pi regular expression compatibility
 

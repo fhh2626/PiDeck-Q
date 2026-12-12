@@ -52,7 +52,13 @@ public:
     };
     /** Reserve a bound runtime for replacement; the generation moves on the next bind. */
     Reservation beginReplacement(const QString &sessionId, const QString &agentId);
+    /** Keep the discovered fork/clone destination unavailable until its projection is ready. */
+    void reserveReplacementDestination(const Target &source, const QString &destination);
     void finishReplacement(const QString &sessionId, const QString &agentId);
+    bool awaitingReplacementIdentity(const QString &sessionId, const QString &agentId) const
+    {
+        return m_replacingAgents.contains(agentId) && m_replacementTokens.contains(sessionId);
+    }
     bool isReplacing(const QString &sessionId, const QString &agentId) const;
     /**
      * True while a replacement reservation owns the session.
@@ -64,7 +70,7 @@ public:
      */
     bool isReplacingSession(const QString &sessionId) const
     {
-        return m_replacementTokens.contains(sessionId);
+        return m_replacingSessions.contains(sessionId);
     }
     /**
      * Commit a replacement reservation: verify the caller still owns it, drop it, and bind
@@ -102,6 +108,7 @@ private:
     // Session-level reservation tickets. Kept apart from the agent set because a dead
     // process' unbind may drop the agent half while the session must stay reserved.
     QHash<QString, quint64> m_replacementTokens;
+    QHash<QString, QString> m_replacementDestinations;
     quint64 m_replacementSequence = 0;
     QHash<quint64, Lease> m_leases;
     QHash<QString, QSet<quint64>> m_leasesBySession;

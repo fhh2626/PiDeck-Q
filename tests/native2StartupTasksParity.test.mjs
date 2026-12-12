@@ -153,6 +153,31 @@ describe("native2 backend startup tasks", () => {
 		assert.ok(ids.includes("builtin-chat"), "the chat project is always visible");
 	});
 
+	test("first-launch editor detection persists discoveries without replacing other settings", async (t) => {
+		let editorDir;
+		const session = await startBackendSession(t, {
+			settings: { wslEnabled: false, externalEditors: {}, maxEditorFileSizeMB: 11 },
+			prepare: (fixture) => {
+				editorDir = join(fixture.root, "editors");
+				mkdirSync(editorDir);
+				// Detection only checks for files. Cover every candidate so no real registry is queried.
+				for (const name of ["code", "cursor", "zed", "subl", "idea", "webstorm", "phpstorm", "pycharm"]) {
+					writeFileSync(join(editorDir, `${name}.exe`), "fixture");
+				}
+				return { env: { PATH: editorDir } };
+			},
+		});
+		const settings = await waitFor(async () => {
+			const { payload } = await session.invoke("settings:get");
+			return payload.result?.externalEditors?.vscode?.command ? payload.result : undefined;
+		}, "startup did not publish its editor discovery");
+		assert.equal(slash(settings.externalEditors.vscode.command), slash(join(editorDir, "code.exe")));
+		assert.equal(settings.externalEditors.vscode.detectedFrom, "path");
+		assert.equal(settings.maxEditorFileSizeMB, 11);
+		const persisted = JSON.parse(readFileSync(join(session.fixture.userData, "settings.json"), "utf8"));
+		assert.deepEqual(persisted.externalEditors, settings.externalEditors);
+	});
+
 	test("ignores the retired RPC timeout when loading and saving desktop settings", async (t) => {
 		const session = await startBackendSession(t, {
 			settings: { rpcTimeout: 900_000, maxEditorFileSizeMB: 11 },

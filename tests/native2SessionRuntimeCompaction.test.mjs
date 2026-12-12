@@ -346,7 +346,7 @@ if (!executable) {
 				writeFileSync(fake.scenarioPath, JSON.stringify({ responses: {
 					get_state: failedReply
 						? { error: "stale failure", replyGate: "state" }
-						: { data: { sessionId: "stale-id", sessionName: "stale-name" }, replyGate: "state" },
+						: [{ data: { sessionId: "stale-id", sessionName: "stale-name" }, replyGate: "state" }, {}],
 					clone: { data: { sessionId: "clone-id", sessionName: "clone-name" } },
 				} }));
 				writeFileSync(`${fake.scenarioPath}.exit`, "released");
@@ -362,6 +362,7 @@ if (!executable) {
 					const retried = (await invoke("sessions:runtime-clone", args)).payload.result;
 					assert.equal(retried.ok, true, JSON.stringify(retried));
 					assert.equal(retried.value.runtimeGeneration, target.runtimeGeneration + 1);
+					assert.notEqual(retried.value.targetSessionId, target.sessionId);
 				}
 			});
 		}

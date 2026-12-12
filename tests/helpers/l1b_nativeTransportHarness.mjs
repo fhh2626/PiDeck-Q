@@ -4,7 +4,7 @@ import { loadTsCommonJs } from "./loadTsCommonJs.mjs";
  * 在沙箱里加载真实的 NativeDesktopTransport，把 fetch / EventSource / 定时器换成可控替身。
  * 定时器永不真正触发（由测试用 fireTimer 手动推进），因此不会挂住事件循环。
  */
-export function loadNativeTransport() {
+export function loadNativeTransport({ now = Date.now } = {}) {
 	const timers = [];
 	const fetchCalls = [];
 	const eventSources = [];
@@ -44,6 +44,7 @@ export function loadNativeTransport() {
 				return fetchImpl(url, init);
 			},
 			EventSource: FakeEventSource,
+			Date: { now },
 			setTimeout: fakeSetTimeout,
 			clearTimeout: fakeClearTimeout,
 		},

@@ -2,7 +2,7 @@
  * Recovery brief lifecycle: decide, generate, degrade, format.
  *
  * Scope (deliberately narrow):
- *   - only a FINAL abnormal termination of a child that actually executed,
+ *   - only a FINAL abnormal termination, including failures before any recorded activity,
  *   - one bounded, tool-free inference using the child's own model/thinking,
  *   - a deterministic evidence brief whenever that inference cannot run,
  *   - never mutate the child's original failure, output, or acceptance state.
@@ -73,14 +73,13 @@ export interface RecoveryBriefTriggerInput {
 export function shouldGenerateRecoveryBrief(input: RecoveryBriefTriggerInput): boolean {
 	if (input.detached) return false;
 	if (input.aborted || input.stopped || input.interrupted || input.timedOut) return true;
-	const abnormal = input.exitCode !== 0 || Boolean(input.error);
-	if (!abnormal) return false;
-	return input.messageCount > 0 || input.toolCount > 0 || input.turns > 0;
+	return input.exitCode !== 0 || Boolean(input.error);
 }
 
 /** Structural view of the result the brief is derived from. */
 export interface RecoveryBriefResultLike {
 	exitCode: number;
+	exitUnconfirmed?: boolean;
 	error?: string;
 	timedOut?: boolean;
 	stopped?: boolean;
@@ -97,7 +96,7 @@ export interface RecoveryBriefResultLike {
 export interface RecoveryBriefSourceResult extends RecoveryBriefResultLike {
 	task: string;
 	agent?: string;
-	progress?: { recentTools?: readonly RecoveryBriefRecentTool[] };
+	progress?: { recentTools?: readonly RecoveryBriefRecentTool[]; currentTool?: string };
 	attemptedModels?: readonly string[];
 	sessionFile?: string;
 	transcriptPath?: string;
@@ -214,7 +213,7 @@ export function recoveryBriefRequest(
 		result: effectiveResult,
 		evidenceInput: {
 			task: result.task,
-			exitCode: result.exitCode,
+			...(!result.exitUnconfirmed ? { exitCode: result.exitCode } : {}),
 			...(result.agent ? { agent: result.agent } : {}),
 			...(result.error ? { error: result.error } : {}),
 			...(result.timedOut ? { timedOut: true } : {}),
@@ -223,6 +222,7 @@ export function recoveryBriefRequest(
 			...(messages ? { messages } : {}),
 			...(options.runtime?.priorMessages ? { priorMessages: options.runtime.priorMessages } : {}),
 			...(result.progress?.recentTools ? { recentTools: result.progress.recentTools } : {}),
+			...(result.exitUnconfirmed && result.progress?.currentTool ? { lastObservedTool: result.progress.currentTool } : {}),
 			...(result.progressSummary ? { progressSummary: result.progressSummary } : {}),
 			...(result.attemptedModels ? { attemptedModels: result.attemptedModels } : {}),
 			...(result.sessionFile ? { sessionFile: result.sessionFile } : {}),
@@ -271,6 +271,17 @@ export function deterministicRecoveryBrief(evidence: RecoveryBriefEvidence): str
 		sections.push("Note: parts of the execution record were clipped or omitted; treat unlisted work as unconfirmed.");
 	}
 	return sections.join("\n\n");
+}
+
+/** Local fallback for terminal paths outside the usual execution finalizer. */
+export function recordedRecoveryBrief(result: RecoveryBriefSourceResult): RecoveryBrief {
+	const { evidenceInput } = recoveryBriefRequest(result);
+	return briefWithSource(result, deterministicRecoveryBrief(buildRecoveryBriefEvidence(evidenceInput)), "fallback", { reason: "recorded-evidence" });
+}
+
+/** A host-side failure without a native result cannot claim an exit code or child progress. */
+export function missingChildRecoveryBrief(error: string): RecoveryBrief {
+	return { source: "fallback", text: deterministicRecoveryBrief(buildRecoveryBriefEvidence({ task: "", error })) };
 }
 
 /** Hard bound for the whole summary lifecycle (auth + provider stream + inference). */
@@ -385,7 +396,8 @@ function errorMessage(error: unknown): string {
 export async function applyRecoveryBrief(input: ApplyRecoveryBriefInput): Promise<RecoveryBriefApplication> {
 	const { result } = input;
 	const cancelled = () => input.aborted === true || input.signal?.aborted === true;
-	if (!shouldGenerateRecoveryBrief(triggerInputFor(result, cancelled(), input.detached === true))) return {};
+	const trigger = triggerInputFor(result, cancelled(), input.detached === true);
+	if (!shouldGenerateRecoveryBrief(trigger)) return {};
 
 	// Never start a new model request after stop/timeout. The events already
 	// recorded by the child are enough to report its last known progress.
@@ -398,10 +410,14 @@ export async function applyRecoveryBrief(input: ApplyRecoveryBriefInput): Promis
 			...(usage ? { usage } : {}),
 		});
 	const cancellationFallback = (usage?: RecoveryBriefUsage) => fallback("cancelled", usage, "- The run received a cancellation signal.");
+	if (result.exitUnconfirmed) return { brief: fallback("exit-unconfirmed", undefined, "- Final state unknown: the child did not acknowledge cancellation.") };
 	if (result.timedOut) return { brief: fallback("run-timeout", undefined, "- The child run timed out.") };
 	if (result.stopped) return { brief: fallback("stopped", undefined, "- The child run was stopped.") };
 	if (result.interrupted) return { brief: fallback("interrupted", undefined, "- The child run was interrupted.") };
 	if (cancelled()) return { brief: cancellationFallback() };
+	if (trigger.messageCount === 0 && trigger.toolCount === 0 && trigger.turns === 0 && evidence.coveredPhases === 0 && !input.evidenceInput.messages?.length) {
+		return { brief: fallback("no-recorded-activity") };
+	}
 
 	// A configured usage budget means extra spend is not authorized; the
 	// deterministic brief is the honest option.

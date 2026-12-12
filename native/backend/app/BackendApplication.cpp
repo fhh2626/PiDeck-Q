@@ -6,6 +6,7 @@
 #include "MemoryMonitor.h"
 #include "RendererHeartbeat.h"
 #include "SettingsCatalog.h"
+#include "SecurityCatalog.h"
 #include "WindowState.h"
 #include "WslController.h"
 #include "runtime/PiLaunch.h"
@@ -310,11 +311,18 @@ BackendApplication::BackendApplication(BackendEnvironment environment, std::uniq
         // `currentMainProcessLocale`: built-in extensions only understand `en-US`/`zh-CN`.
         return maincopy::localeTag(maincopy::resolveLocale(readSettingsCatalog(settingsPath).settings));
     };
-    // The security gate reads its policy snapshot from this path; the extensions stage
-    // owns writing it, so the runtime only forwards it when it exists.
+    // Give even a fresh desktop an established snapshot path for live menu updates.
+    // Do not replace an unreadable existing snapshot: the extension fails closed.
     const QString securitySnapshot =
         QDir(m_environment.userDataDir).filePath(QStringLiteral("security-policy.json"));
-    if (QFileInfo::exists(securitySnapshot)) runtimeDeps.securitySnapshotPath = securitySnapshot;
+    if (!QFileInfo::exists(securitySnapshot)) {
+        QString error;
+        if (!security::ensureSnapshot(settingsPath, securitySnapshot, &error) && m_appLog) {
+            m_appLog->write(QStringLiteral("warn"), QStringLiteral("security"),
+                            QStringLiteral("Could not initialize policy snapshot"), {});
+        }
+    }
+    runtimeDeps.securitySnapshotPath = securitySnapshot;
     // Completion toast: the coordinator already decided this was a real completion, so
     // the notification owner only applies the settings/platform gate (AgentManager's
     // notifySessionEnd does the same split).

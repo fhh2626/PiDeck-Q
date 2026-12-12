@@ -649,6 +649,7 @@ test("useSessionRuntimeController: real compiled hook correctly evaluates canMut
   const atoms = compileModule("src/renderer/src/atoms/session-atoms.ts", {
     "./session-model-references": loadTsCommonJs("src/renderer/src/atoms/session-model-references.ts"),
     "./timelineRuntimeRecovery": loadTsCommonJs("src/renderer/src/atoms/timelineRuntimeRecovery.ts"),
+    "./session-message-cache-retention": loadTsCommonJs("src/renderer/src/atoms/session-message-cache-retention.ts"),
     "../utils/agentRuntimeState": runtimeState,
     "../utils/optimisticUserReconciliation": compileModule(
       "src/renderer/src/utils/optimisticUserReconciliation.ts",

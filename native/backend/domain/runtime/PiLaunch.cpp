@@ -307,7 +307,21 @@ Launch build(const Request &request)
         if (remaining.isEmpty()) env.remove(QStringLiteral("WSLENV"));
         else env.insert(QStringLiteral("WSLENV"), remaining);
     }
+    const QString runtimeSecurityKey = QStringLiteral("PIDECK_RUNTIME_SECURITY_ID");
+    env.remove(runtimeSecurityKey);
+    if (launch.viaWsl) {
+        const QString remaining = withoutWslEnvName(env.value(QStringLiteral("WSLENV")), runtimeSecurityKey);
+        if (remaining.isEmpty()) env.remove(QStringLiteral("WSLENV"));
+        else env.insert(QStringLiteral("WSLENV"), remaining);
+    }
     if (!request.securitySnapshotPath.isEmpty()) {
+        if (!request.securityRuntimeId.isEmpty()) {
+            env.insert(runtimeSecurityKey, request.securityRuntimeId);
+            if (launch.viaWsl) {
+                env.insert(QStringLiteral("WSLENV"),
+                           appendWslEnvName(env.value(QStringLiteral("WSLENV")), runtimeSecurityKey));
+            }
+        }
         env.insert(QStringLiteral("PIDECK_SECURITY_CONFIG"),
                    launch.viaWsl ? toWslLinuxPath(request.securitySnapshotPath)
                                 : request.securitySnapshotPath);

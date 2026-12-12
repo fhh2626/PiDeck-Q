@@ -170,12 +170,28 @@ when later work needs the saved file.
 subagent({ action: "status" })
 subagent({ action: "status", view: "fleet" })
 subagent({ action: "status", id: "run-id", view: "transcript", index: 0 })
+subagent({ action: "summary", id: "child-run-id" })
+subagent({ action: "summary", id: "child-run-id", message: "Focus on tests and remaining blockers." })
 subagent({ action: "steer", id: "run-id", message: "Focus on the failing test." })
 subagent({ action: "interrupt", id: "run-id" })
 subagent({ action: "stop", id: "retained-workflow-id", childId: "child-key" })
 subagent({ action: "children.list" })
 subagent({ action: "resume", id: "settled-child-id", message: "Recheck the accepted fix." })
 ```
+
+Use `summary` before retrying when an expected child report is missing. It returns a
+read-only snapshot for a child of the current session. Use its run id (not the
+workflow root), and `index` when the run has several children. It never resumes,
+steers, waits for, or interrupts a child. The optional `message` is a summary focus,
+not a new instruction. A missing or focused report may use one bounded tool-free
+call to the child's own model when permitted. Stopped, interrupted, timed-out,
+unconfirmed, and budget-limited runs use recorded evidence only. A saved file-only
+report stays a reference. Missing evidence is reported explicitly.
+
+Inside a workflow, `const report = await runs.summary("audit")` returns a local
+string snapshot for a previously launched key. It does not consume a result or
+wait for the child to finish. You must still await the original launch. Do not
+poll for a result or interpret a live snapshot as permission to start a replacement.
 
 `interrupt` cancels an active direct foreground child or an explicitly targeted
 nested run. Retained workflow roots and their active child targets support

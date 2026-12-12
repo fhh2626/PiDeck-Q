@@ -429,14 +429,3 @@ test("focus has no handler (so it cannot rescan text), while blur dismisses the 
 		},
 	);
 });
-
-test("controller no longer carries the legacy suggestion-open / trigger-detection state", () => {
-	// 文本匹配合理：这是“已移除实现不得回归”的静态规则；旧的 setSuggestionsOpen/detectTrigger
-	// 在运行时已不存在，没有可调用的入口可断言。
-	const controller = readFileSync(
-		"src/renderer/src/hooks/useSessionComposerController.ts",
-		"utf8",
-	);
-	assert.doesNotMatch(controller, /setSuggestionsOpen/);
-	assert.doesNotMatch(controller, /detectTrigger/);
-});

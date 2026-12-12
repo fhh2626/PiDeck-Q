@@ -76,12 +76,11 @@ export const ComposerArea = forwardRef<HTMLElement, ComposerAreaProps>(function 
   const sessionRecord = useAtomValue(sessionRecordByIdAtomFamily(props.sessionId));
   // 模型列表与视觉桥配置用全应用共享快照（与时间线气泡同一数据源）：
   // 避免每个输入框各拉一次 IPC，也保证「输入框提示」与「气泡转换卡片」判定一致。
-  const capabilities = useVisionBridgeCapabilities();
-  const availableModels = capabilities.models;
-
   const selectedModel = resolveSelectedModel(composer.record?.model, composer.runtime?.state);
   const currentModelId = selectedModel.modelId;
   const currentProvider = selectedModel.provider;
+  const capabilities = useVisionBridgeCapabilities(Boolean(currentModelId));
+  const availableModels = capabilities.models;
 
   const imagePicker = useComposerImagePicker({
     sessionId: props.sessionId,

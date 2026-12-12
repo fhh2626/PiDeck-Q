@@ -28,6 +28,8 @@ struct SessionSummary {
     qint64 updatedAt = 0;
     int messageCount = 0;
     QString source = QStringLiteral("pi");
+    /** Pi header identity, for internal catalog reconciliation (not renderer summary JSON). */
+    QString piSessionId;
     bool wsl = false;
     bool hasModel = false;
     QString modelProvider;

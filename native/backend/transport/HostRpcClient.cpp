@@ -1,4 +1,5 @@
 #include "HostRpcClient.h"
+#include "../TestDeadline.h"
 
 #include <QElapsedTimer>
 #include <QJsonDocument>
@@ -94,6 +95,8 @@ std::shared_ptr<HostRequest> HostRpcClient::request(const QString &method, const
     // bridge closes. Connection loss still rejects every pending request and is
     // fatal to the backend, so no runtime may continue past that shutdown.
     if (timeoutPolicy == TimeoutPolicy::Deadline) {
+        if (timeoutMs == host::kDefaultRequestTimeoutMs)
+            timeoutMs = fixtureDeadline(QStringLiteral("--test-host-deadline-ms="), timeoutMs, 250);
         QTimer::singleShot(timeoutMs, handle.get(), [this, id, method] {
             const auto pending = m_pending.take(id);
             if (!pending) return;

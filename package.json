@@ -1,6 +1,6 @@
 {
   "name": "pi-desktop",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "PiDeck-Q is an open-source desktop workbench supporting the original Pi Agent and Pi-Bolt across local project folders with session history, Git integration, terminal, and config management.",
   "private": true,
   "engines": {
@@ -160,7 +160,7 @@
     "radix-ui": "^1.6.7",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "react-resizable-panels": "^4.12.2",
+    "react-resizable-panels": "^4.27.2",
     "rehype-katex": "^7.0.1",
     "remark-breaks": "^4.0.0",
     "remark-gfm": "^4.0.1",

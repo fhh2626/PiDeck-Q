@@ -112,7 +112,8 @@ export function transformSystemPrompt(input: TransformInput): TransformResult {
 	if (!layout) return unchanged('unsupported-layout: original preserved');
 	// APPEND_SYSTEM is user-owned even if it resembles our documentation/list syntax.
 	const append = input.options?.appendSystemPrompt;
-	if (append) {
+	// Pi-Bolt 1.7.0 can enter a truthiness-only guard for '' after warm-up; indexOf('') is always 0.
+	if (typeof append === 'string' && append.length > 0) {
 		const at = original.indexOf(append);
 		if (at < 0 || at < layout.docsEnd) return unchanged('ambiguous-append-boundary: original preserved');
 	}

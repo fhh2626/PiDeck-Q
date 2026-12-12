@@ -17,6 +17,7 @@ import { dirname, join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 
 import { verifyBuildArtifacts } from "../scripts/verify-build-artifacts.mjs";
+import { WEBSEARCH_RUNTIME_FILES } from "./helpers/packagedExtensionFixture.mjs";
 
 const REPO_ROOT = process.cwd();
 const REAL_STAGE = resolve(REPO_ROOT, process.env.PIDECK_STAGE_DIR || "build/native2-validation-unpacked");
@@ -53,6 +54,7 @@ const CHANGE_PROMPT_FILES = [
 	"extensions/pideck-q-subagents/src/runs/shared/child-loader-identity.ts",
 	"extensions/pideck-q-webfetch.ts",
 	"extensions/pideck-q-webfetch/dist/index.mjs",
+	...WEBSEARCH_RUNTIME_FILES.map((file) => `extensions/${file}`),
 ];
 
 // The verifier selects binary names for its host platform, even for synthetic stages.

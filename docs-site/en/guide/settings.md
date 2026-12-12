@@ -66,6 +66,8 @@ These extensions extend the pi Agent runtime; PiDeck manages their configuration
 - **Extension Store** — Browse and install community extensions.
 - **Custom Extensions** — Load your own extensions from local files.
 
+The built-in `web_search` tool can use `ALL_PROXY=socks5h://…` in the Agent process, with `HTTP_PROXY` and `HTTPS_PROXY` unset, for both its primary Responses search and fallback searches. It honors `NO_PROXY`. This does not proxy ordinary model calls or change Pi 1.9.0’s rejection of SOCKS5h `HTTP_PROXY` / `HTTPS_PROXY` before extensions load.
+
 ## Keyboard Shortcuts
 
 | Action | Shortcut |

@@ -7,6 +7,8 @@ interface BeginForegroundChildInput {
 	description?: string;
 	authoredTask: string;
 	effectivePrompt: string;
+	outputMode?: ForegroundChildControl["outputMode"];
+	liveSummary?: ForegroundChildControl["liveSummary"];
 	cwd?: string;
 	outputPath?: string;
 	rerun?: PromptAuditRerunContract;
@@ -177,6 +179,8 @@ export function beginForegroundChild(control: ForegroundRunControl, input: Begin
 	const child: ForegroundChildControl = {
 		index: input.index,
 		agent: input.agent,
+		...(input.outputMode ? { outputMode: input.outputMode } : {}),
+		...(input.liveSummary ? { liveSummary: input.liveSummary } : {}),
 		...(input.description ? { description: input.description } : {}),
 		startedAt: now,
 		updatedAt: now,
@@ -208,6 +212,13 @@ export function beginForegroundChild(control: ForegroundRunControl, input: Begin
 		...(input.rerun ? { rerun: input.rerun } : {}),
 	});
 	syncCurrentChild(control, child);
+}
+
+/** Keep child messages separate from UI progress, which also carries provider diagnostics. */
+export function recordSummaryOutput(control: ForegroundRunControl | undefined, index: number, text: string): void {
+	const child = control?.activeChildren?.get(index);
+	if (!child || child.outputMode === "file-only" || !text.trim()) return;
+	child.summaryProgress = [child.summaryProgress, text.slice(-4000)].filter(Boolean).join("\n").split("\n").slice(-8).join("\n").slice(-4000);
 }
 
 export function updateForegroundChild(control: ForegroundRunControl, index: number, progress: AgentProgress | undefined): void {

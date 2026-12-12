@@ -22,7 +22,8 @@ const RUN_SUPERVISION_GUIDANCE = "Native Pi children request a supervisor decisi
 const SUBAGENT_ORCHESTRATOR_BOUNDARY_GUIDANCE = "Ordinary child subagents are not orchestrators. Only explicitly configured fanout children may use the child-safe subagent tool, still bounded by depth/session limits.";
 const SUBAGENT_EXPERT_CONSULTATION_GUIDANCE = "For expert consultation on material unknowns, use available supervisor dialogue when a focused answer is enough.";
 const SUBAGENT_READONLY_REVIEW_GUIDANCE = "Use the 'readonly' agent in a fresh context for independent review, then have the parent synthesize and apply fixes.";
-const SUBAGENT_STATUS_GUIDANCE = "Retained runs expose their run id, output logs, status via { action: \"status\", id }, and lifecycle diagnostics via { action: \"debug.run\", id }. Include output paths and residual risks when reporting results.";
+const SUBAGENT_SUMMARY_GUIDANCE = 'Use subagent({action:"summary",id}) for a child progress or final report, including after stop, timeout or failure. If a report is missing, check it before retrying. This never resumes or interrupts the child. Inside workflows use await runs.summary(key) for a previously launched child.';
+const SUBAGENT_STATUS_GUIDANCE = `Retained runs expose their run id, output logs, status via { action: "status", id }, and lifecycle diagnostics via { action: "debug.run", id }. Include output paths and residual risks when reporting results. ${SUBAGENT_SUMMARY_GUIDANCE}`;
 
 export const DEFAULT_SUBAGENT_TOOL_DESCRIPTION = `Delegate to configured subagents. For execution, omit action and use {agent, task?} for one child, workflowScript for inline orchestration, workflowScriptPath to load a script from the request cwd, or a named workflow resource for permission/policy-aware execution. ${WORKFLOW_RESOURCE_GUIDANCE} ${AGENT_SELECTION_GUIDANCE} The script inputs are mutually exclusive. Use action:'validate' with either script input to check it without launching children. For multi-step or parallel work, make exactly one top-level foreground subagent workflow call; launch children only inside that workflow and do not make another top-level call for them. ${SUBAGENT_FOREGROUND_GUIDANCE} ${RUN_SUPERVISION_GUIDANCE} Use runs.run('key',{agent,task}) for one child, await runs.all([{key:'a',agent:'readonly',task:'...'},{key:'b',agent:'readonly',task:'...'}]) for ordinary parallel children, and read its ordered array result with indexes, destructuring, or .map(...), not by key property. ${WORKFLOW_SCRIPT_PORTABILITY_GUIDANCE} ${WORKFLOW_LANES_GUIDANCE} ${WORKFLOW_RESUME_KEY_GUIDANCE} ${WORKFLOW_HOST_GUIDANCE} ${WORKTREE_BASE_REF_GUIDANCE} ${SUBAGENT_FAILURE_RECOVERY_GUIDANCE} ${WORKFLOW_SUPERVISOR_HANDOFF_GUIDANCE} ${SUBAGENT_ORCHESTRATOR_BOUNDARY_GUIDANCE} ${SUBAGENT_READONLY_REVIEW_GUIDANCE} ${SUBAGENT_EXPERT_CONSULTATION_GUIDANCE} ${SUBAGENT_STATUS_GUIDANCE} Use action only for management/control. Use guide or the pi-subagents skill for advanced workflow details.`;
 
@@ -30,6 +31,7 @@ export const SUBAGENT_TOOL_PROMPT_SNIPPET = "Delegate to subagents; orchestrate 
 
 export const SUBAGENT_TOOL_PROMPT_GUIDELINES = [
 	`Use subagent only when delegation is needed. ${AGENT_SELECTION_GUIDANCE}`,
+	SUBAGENT_SUMMARY_GUIDANCE,
 	'Omit action for execution; use { agent, task? } for one child. For multi-step or parallel work, make exactly one top-level { workflowScript, async: false } call and launch children only inside it. Use action only for management/control.',
 	"workflowScript rejects nested async function, arrow, and method helpers; use top-level await, plain helper functions, or explicit Promise chains.",
 	"Inside workflowScript, use runs.run/runs.all and await their results. runs.all returns an ordered array, not a key map; stored runs.run promises must later be observed with direct await, Promise.race, or Promise.all.",
@@ -99,7 +101,7 @@ SUPERVISION / SAFETY:
 • ${WORKFLOW_HOST_GUIDANCE}
 • Ordinary children are not orchestrators. Keep one writer per cwd/worktree and use fresh read-only reviewers for independent checks.
 • For expert consultation on material unknowns, use available supervisor dialogue when a focused answer is enough.
-• Retained status and artifacts remain available through {action:"status",id:"..."}.`;
+• Retained status and artifacts remain available through {action:"status",id:"..."}. ${SUBAGENT_SUMMARY_GUIDANCE}`;
 
 
 function isToolDescriptionMode(value: unknown): value is ToolDescriptionMode {

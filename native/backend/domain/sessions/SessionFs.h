@@ -2,8 +2,10 @@
 
 #include "SessionCommand.h"
 
+#include <QByteArray>
 #include <QString>
 #include <QStringList>
+#include <functional>
 
 /**
  * Session storage adapter: native filesystem or WSL through `wsl.exe`.
@@ -54,8 +56,9 @@ public:
     QStringList listNames(const QString &directory) const;
     /** Strict enumeration for ownership checks; failures are not empty directories. */
     bool listNamesChecked(const QString &directory, QStringList *names) const;
-    /** Bounded ownership read; rejects oversized files before decoding. */
-    bool readTextBounded(const QString &path, qint64 maxBytes, QString *content, qint64 *bytes, QString *error) const;
+    /** Stream complete ownership records. Never treat a partial read as proof of ownership. */
+    bool readOwnershipLines(const QString &path, qint64 maxLineBytes, qint64 maxBytes, qint64 *bytes,
+                            const std::function<void(const QByteArray &)> &onLine) const;
 
     bool readText(const QString &path, QString *content, QString *error) const;
     bool readHead(const QString &path, qint64 maxBytes, QString *content, QString *error) const;

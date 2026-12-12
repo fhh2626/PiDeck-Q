@@ -28,6 +28,160 @@ function createTransport(harness) {
 	return transport;
 }
 
+const CATCHUP_DELAY_MS = 400;
+const HEARTBEAT_INTERVAL_MS = 3_000;
+const RECOVERY_GRACE_MS = 5_000;
+const GENERATION = "generation-a";
+
+function createStalledEventRecovery() {
+	let now = 10_000;
+	const harness = loadNativeTransport({ now: () => now });
+	const transport = new harness.NativeDesktopTransport(BASE_URL, "secret", { initialEventSeq: 10 });
+	const emit = (source, seq, channel, ...args) => source.onmessage({
+		lastEventId: String(seq), data: JSON.stringify({ channel, args }),
+	});
+	const heartbeat = () => transport.handleHeartbeat({ eventSeq: 13, eventSourceGeneration: GENERATION });
+	const tickCatchup = () => {
+		now += CATCHUP_DELAY_MS;
+		const [timer] = harness.pendingTimers(CATCHUP_DELAY_MS);
+		assert.ok(timer, "expected a scheduled catch-up check");
+		harness.fireTimer(timer);
+	};
+	emit(harness.eventSources[0], 11, "native.eventChannelReady", { eventSeq: 11, eventSourceGeneration: GENERATION });
+	transport.activateAfter(10);
+	const advance = (ms) => { now += ms; };
+	return { harness, transport, emit, heartbeat, tickCatchup, advance };
+}
+
+test("a later heartbeat does not tear down a fresh SSE replay before its first complete frame", () => {
+	const { harness, transport, emit, heartbeat, tickCatchup, advance } = createStalledEventRecovery();
+	const seen = [];
+	const channel = harness.ipcChannels.sessionsRuntimeEvent;
+	transport.subscribe(channel, (event) => seen.push(event));
+	try {
+		advance(2 * HEARTBEAT_INTERVAL_MS); // The old cursor has stopped advancing.
+		heartbeat();
+		tickCatchup();
+		const [original, replay] = harness.eventSources;
+		assert.equal(original.closed, true);
+		assert.ok(replay);
+		const replayUrl = new URL(replay.url);
+		assert.equal(replayUrl.searchParams.get("lastEventId"), "11");
+		assert.equal(replayUrl.searchParams.get("token"), "secret");
+
+		advance(HEARTBEAT_INTERVAL_MS - CATCHUP_DELAY_MS);
+		heartbeat();
+		tickCatchup();
+		assert.equal(replay.closed, false, "the replacement must have time to finish its first large frame");
+		emit(replay, 12, channel, { order: 12 });
+		emit(replay, 13, channel, { order: 13 });
+		emit(replay, 13, "native.eventChannelReady", { eventSeq: 13, eventSourceGeneration: GENERATION });
+		assert.deepEqual(seen.map((event) => event.order), [12, 13]);
+		assert.equal(transport.getLastEventSeq(), 13);
+		assert.equal(harness.pendingTimers(CATCHUP_DELAY_MS).length, 0);
+		assert.equal(harness.eventSources.length, 2);
+	} finally {
+		transport.dispose();
+	}
+});
+
+test("a replacement SSE replay that makes no progress is retried after a bounded grace", () => {
+	const { harness, transport, heartbeat, tickCatchup, advance } = createStalledEventRecovery();
+	try {
+		advance(2 * HEARTBEAT_INTERVAL_MS);
+		heartbeat();
+		tickCatchup();
+		const replay = harness.eventSources[1];
+		assert.ok(replay);
+
+		advance(HEARTBEAT_INTERVAL_MS - CATCHUP_DELAY_MS);
+		heartbeat();
+		for (let elapsed = HEARTBEAT_INTERVAL_MS; elapsed < RECOVERY_GRACE_MS; elapsed += CATCHUP_DELAY_MS) {
+			tickCatchup();
+			assert.equal(replay.closed, false, `replay was closed after only ${elapsed} ms`);
+		}
+		tickCatchup();
+		assert.equal(replay.closed, true);
+		assert.equal(harness.eventSources.length, 3);
+		assert.equal(new URL(harness.eventSources[2].url).searchParams.get("lastEventId"), "11");
+	} finally {
+		transport.dispose();
+	}
+});
+
+test("automatic EventSource replay survives a lagging heartbeat before its first frame", () => {
+	const { harness, transport, emit, heartbeat, tickCatchup, advance } = createStalledEventRecovery();
+	try {
+		const [source] = harness.eventSources;
+		advance(6_000);
+		source.readyState = 0;
+		source.onerror();
+		advance(3_000);
+		source.readyState = 1;
+		source.onopen?.();
+		heartbeat();
+		tickCatchup();
+		assert.equal(source.closed, false);
+		emit(source, 13, "native.eventChannelReady", { eventSeq: 13 });
+		assert.equal(transport.getLastEventSeq(), 13);
+	} finally {
+		transport.dispose();
+	}
+});
+
+test("an unchanged replay cursor gets a longer but bounded next attempt", () => {
+	const { harness, transport, emit, heartbeat, tickCatchup, advance } = createStalledEventRecovery();
+	try {
+		advance(6_000);
+		heartbeat();
+		tickCatchup();
+		const first = harness.eventSources[1];
+		advance(5_000);
+		heartbeat();
+		tickCatchup();
+		assert.equal(first.closed, true);
+		const second = harness.eventSources[2];
+		assert.equal(new URL(second.url).searchParams.get("lastEventId"), "11");
+		advance(6_000);
+		heartbeat();
+		tickCatchup();
+		assert.equal(second.closed, false, "a valid first frame can take longer than the initial grace");
+		emit(second, 13, "native.eventChannelReady", { eventSeq: 13 });
+		assert.equal(transport.getLastEventSeq(), 13);
+	} finally {
+		transport.dispose();
+	}
+});
+
+test("startup fallback retries and reports health even with a matching heartbeat cursor", async () => {
+	let now = 10_000;
+	const harness = loadNativeTransport({ now: () => now });
+	const health = [];
+	const transport = new harness.NativeDesktopTransport(BASE_URL, "secret", {
+		initialEventSeq: 11, initialEventSourceGeneration: GENERATION,
+		onEventChannelHealthChange: (healthy) => health.push(healthy),
+	});
+	try {
+		harness.fireTimer(harness.pendingTimers(8_000)[0]);
+		await assert.rejects(transport.ready(), /timed out/);
+		transport.reconnect(); // Boot fallback.
+		const fallback = harness.eventSources[1];
+		fallback.onopen?.(); // HTTP open isn't the application ready marker.
+		transport.handleHeartbeat({ eventSeq: 11, eventSourceGeneration: GENERATION });
+		const [deadline] = harness.pendingTimers(8_000);
+		assert.ok(deadline, "fallback needs an independent ready deadline");
+		now += 8_000;
+		harness.fireTimer(deadline);
+		assert.equal(fallback.closed, true);
+		assert.deepEqual(health, [false]);
+		harness.eventSources[2].onmessage({ lastEventId: "11", data: JSON.stringify({ channel: "native.eventChannelReady", args: [] }) });
+		assert.deepEqual(health, [false, true]);
+		assert.equal(harness.timers.filter((timer) => !timer.cleared && !timer.fired).length, 0);
+	} finally {
+		transport.dispose();
+	}
+});
+
 test("bounded read RPC aborts the in-flight fetch and reports a timeout naming the channel", async () => {
 	const harness = loadNativeTransport();
 	harness.setFetch(hangingFetch());

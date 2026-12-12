@@ -12,13 +12,14 @@
 #include <deque>
 #include <exception>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
 namespace background {
 namespace {
 
-enum class Lane { Domain, InteractiveRead };
+enum class Lane { Domain, InteractiveRead, StartupProbe };
 
 /**
  * Single-owner dispatch within one lane: one thread and one FIFO queue.
@@ -36,16 +37,29 @@ public:
             static SerialExecutor *reader = new SerialExecutor(QStringLiteral("pideck-file-read"));
             return *reader;
         }
+        if (lane == Lane::StartupProbe) {
+            static SerialExecutor *probe = new SerialExecutor(QStringLiteral("pideck-startup-probe"));
+            return *probe;
+        }
         static SerialExecutor *executor = new SerialExecutor(QStringLiteral("pideck-domain"));
         return *executor;
     }
 
-    void submit(std::function<void()> job)
+    bool submit(std::function<void()> job)
     {
         QMutexLocker lock(&m_mutex);
-        if (m_stopping || m_abandoned.load(std::memory_order_acquire)) return;
+        if (m_stopping || m_abandoned.load(std::memory_order_acquire)) return false;
+        // Set the worker up before admitting the job. A failed allocation must not
+        // leave a queued task that a later submission can unexpectedly start.
+        if (!m_thread) {
+            auto worker = std::make_unique<Worker>(this);
+            worker->setObjectName(m_name);
+            worker->start();
+            m_thread = worker.release();
+        }
         m_queue.push_back(std::move(job));
         m_wake.wakeOne();
+        return true;
     }
 
     void requestStop()
@@ -140,14 +154,9 @@ private:
         SerialExecutor *m_owner;
     };
 
-    explicit SerialExecutor(const QString &name)
-    {
-        auto *worker = new Worker(this);
-        worker->setObjectName(name);
-        m_thread = worker;
-        worker->start();
-    }
+    explicit SerialExecutor(QString name) : m_name(std::move(name)) {}
 
+    const QString m_name;
     mutable QMutex m_mutex;
     QWaitCondition m_wake;
     std::deque<std::function<void()>> m_queue;
@@ -165,16 +174,19 @@ struct Job {
     Outcome outcome;
 };
 
-void runOnExecutor(SerialExecutor &executor, std::function<QJsonValue()> task,
+bool runOnExecutor(SerialExecutor &executor, std::function<QJsonValue()> task,
                    std::function<void(Outcome)> continuation)
 {
     auto job = std::make_shared<Job>();
     job->task = std::move(task);
     job->continuation = std::move(continuation);
-    executor.submit([job, &executor]() {
+    return executor.submit([job, &executor]() {
         try {
             job->outcome.value = job->task();
             job->outcome.ok = true;
+        } catch (const std::bad_alloc &) {
+            // Do not allocate a diagnostic string while handling an allocation failure.
+            job->outcome.error = QStringLiteral("Background work allocation failed");
         } catch (const std::exception &error) {
             job->outcome.ok = false;
             job->outcome.error = QString::fromUtf8(error.what());
@@ -222,15 +234,18 @@ bool drainAndStop(int timeoutMs)
 {
     SerialExecutor &domain = SerialExecutor::instance(Lane::Domain);
     SerialExecutor &reads = SerialExecutor::instance(Lane::InteractiveRead);
+    SerialExecutor &probes = SerialExecutor::instance(Lane::StartupProbe);
     const QDeadlineTimer deadline(qMax(0, timeoutMs));
-    // Stop both queues before joining either one. Otherwise a finishing read could
-    // keep running queued work while shutdown waits for an unrelated domain task.
+    // Stop all queues before joining any one, so no idle lane picks up queued work
+    // while shutdown is waiting for an unrelated task.
     domain.requestStop();
     reads.requestStop();
-    if (domain.abandoned() || reads.abandoned()) return false;
+    probes.requestStop();
+    if (domain.abandoned() || reads.abandoned() || probes.abandoned()) return false;
     const bool domainStopped = domain.joinUntil(deadline);
     const bool readsStopped = reads.joinUntil(deadline);
-    return domainStopped && readsStopped;
+    const bool probesStopped = probes.joinUntil(deadline);
+    return domainStopped && readsStopped && probesStopped;
 }
 
 void runInteractiveRead(std::function<QJsonValue()> task, std::function<void(Outcome)> continuation)
@@ -238,10 +253,16 @@ void runInteractiveRead(std::function<QJsonValue()> task, std::function<void(Out
     runOnExecutor(SerialExecutor::instance(Lane::InteractiveRead), std::move(task), std::move(continuation));
 }
 
+bool detail::submitStartupProbe(std::function<QJsonValue()> task, std::function<void(Outcome)> continuation)
+{
+    return runOnExecutor(SerialExecutor::instance(Lane::StartupProbe), std::move(task), std::move(continuation));
+}
+
 bool abandoned()
 {
     return SerialExecutor::instance(Lane::Domain).abandoned()
-        || SerialExecutor::instance(Lane::InteractiveRead).abandoned();
+        || SerialExecutor::instance(Lane::InteractiveRead).abandoned()
+        || SerialExecutor::instance(Lane::StartupProbe).abandoned();
 }
 
 } // namespace background

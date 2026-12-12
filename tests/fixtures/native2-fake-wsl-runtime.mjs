@@ -21,15 +21,27 @@ export function runFakeWslRuntime(scenario, argv, logPath) {
     }, 10);
     timer.unref();
   }
+  let sessionFile = scenario.runtimeReportedPath;
+  let sessionId;
   lines.on("line", async (line) => {
     const request = JSON.parse(line);
     if (logPath) appendFileSync(logPath, `${JSON.stringify({ rpc: request.type, argv })}\n`);
-    const data = request.type === "get_messages" ? { messages: [] }
-      : request.type === "get_state" ? { thinkingLevel: "off", ...(scenario.runtimeReportedPath ? { sessionFile: scenario.runtimeReportedPath } : {}) }
-      : ["fork", "clone"].includes(request.type) ? { cancelled: true } : {};
     try {
       const gate = reconnecting ? scenario.reconnectReplyGates?.[request.type] : scenario.runtimeReplyGates?.[request.type];
       if (gate) await waitForFakeWslGate(gate);
+      let data = {};
+      if (request.type === "get_messages") data = { messages: [] };
+      if (request.type === "get_state") {
+        data = { thinkingLevel: "off", sessionFile, sessionId };
+      }
+      if (request.type === "fork" || request.type === "clone") {
+        data = { cancelled: !scenario.runtimeReplacementPath };
+        if (!data.cancelled) {
+          sessionFile = scenario.runtimeReplacementPath;
+          sessionId = "replacement-pi-id";
+          if (request.type === "fork") data.text = "edit in WSL";
+        }
+      }
       process.stdout.write(`${JSON.stringify({ id: request.id, type: "response", command: request.type, success: true, data })}\n`);
     } catch (error) {
       process.stderr.write(`${error.message}\n`);

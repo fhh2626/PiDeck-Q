@@ -1,5 +1,8 @@
 #include "RuntimeCoordinator.h"
 
+#include "SecurityCatalog.h"
+#include "../logs/AppLogStore.h"
+
 #include "RuntimeTypes.h"
 #include "../sessions/SessionCatalogStore.h"
 
@@ -224,11 +227,24 @@ void Coordinator::persistRuntimeIdentity(const QString &sessionId, const AgentSe
         SessionCatalogStore::RuntimeIdentity{tab.sessionEnvironment, tab.wslDistro, tab.wslUser});
 }
 
+// Publish only identities matched by the desktop's existing Pi RPC handshake.
+void Coordinator::updateSecurityBinding(const QString &agentId, const QString &sessionId,
+                                        const QString &piSessionId)
+{
+    if (m_deps.securitySnapshotPath.isEmpty()) return;
+    if (!security::setRuntimeSession(m_deps.securitySnapshotPath, agentId, piSessionId, sessionId, nullptr)
+        && m_deps.services && m_deps.services->appLog) {
+        m_deps.services->appLog->write(QStringLiteral("warn"), QStringLiteral("security"),
+            QStringLiteral("Could not update runtime identity in policy snapshot"), {});
+    }
+}
+
 int Coordinator::bindSession(const QString &sessionId, const QString &agentId)
 {
     if (deletionBlocks(sessionId) || deletionBlocksAgent(agentId))
         throw ChannelError(QStringLiteral("Session deletion is in progress"));
     const int generation = m_bindings.bind(sessionId, agentId);
+    if (auto *bound = agent(agentId)) updateSecurityBinding(agentId, sessionId, bound->tab().piSessionId);
     // Oracle `bind` unconditionally drops this session's pending asks: after a rebind the
     // process that asked them is gone or has a new generation, so a late answer must not
     // be forwarded to the new runtime.
@@ -243,6 +259,9 @@ int Coordinator::completeReplacement(const QString &sessionId, const QString &ag
         throw ChannelError(QStringLiteral("Session deletion is in progress"));
     const int generation =
         m_bindings.completeReplacement(sessionId, agentId, newSessionId, newAgentId);
+    if (auto *bound = agent(newAgentId)) {
+        updateSecurityBinding(newAgentId, newSessionId, bound->tab().piSessionId);
+    }
     clearPendingUi(newSessionId);
     return generation;
 }

@@ -16,6 +16,8 @@ namespace {
 
 using internal::kSecurityTools;
 
+const QString kRuntimeSessions = QStringLiteral("runtimeSessions");
+
 bool validDirectoryEntry(const QJsonValue &value)
 {
     if (!value.isString()) return false;
@@ -39,6 +41,13 @@ QStringList errorsOf(const QJsonObject &config)
 bool writeSnapshot(const QString &snapshotPath, const QJsonObject &config, QString *error)
 {
     QJsonObject snapshot = buildSnapshot(config);
+    // Menu/config edits and runtime handoffs are serialized by the desktop owner.
+    // The runtime table is intentionally not part of settings or the IPC patch.
+    QJsonValue existing;
+    if (jsonfile::readJson(snapshotPath, &existing, nullptr) == jsonfile::ReadState::Ok) {
+        const auto bindings = existing.toObject().value(kRuntimeSessions);
+        if (bindings.isObject()) snapshot.insert(kRuntimeSessions, bindings);
+    }
     QString writeError;
     if (!jsonfile::writeJsonAtomic(snapshotPath, snapshot, &writeError)) {
         if (error) *error = writeError;
@@ -196,6 +205,28 @@ QStringList validateConfig(const QJsonObject &config)
         }
     }
     return errors;
+}
+
+bool setRuntimeSession(const QString &snapshotPath, const QString &runtimeId,
+                       const QString &piSessionId, const QString &sessionId, QString *error)
+{
+    QJsonValue current;
+    if (jsonfile::readJson(snapshotPath, &current, error) != jsonfile::ReadState::Ok
+        || !current.isObject()) return false;
+    QJsonObject snapshot = current.toObject();
+    QJsonObject bindings = snapshot.value(kRuntimeSessions).toObject();
+    if (piSessionId.isEmpty() || sessionId.isEmpty()) {
+        if (!bindings.contains(runtimeId)) return true;
+        bindings.remove(runtimeId);
+    } else {
+        const QJsonObject binding{{QStringLiteral("piSessionId"), piSessionId},
+                                  {QStringLiteral("sessionId"), sessionId}};
+        if (bindings.value(runtimeId) == binding) return true;
+        bindings.insert(runtimeId, binding);
+    }
+    if (bindings.isEmpty()) snapshot.remove(kRuntimeSessions);
+    else snapshot.insert(kRuntimeSessions, bindings);
+    return jsonfile::writeJsonAtomic(snapshotPath, snapshot, error);
 }
 
 QJsonObject buildSnapshot(const QJsonObject &config)

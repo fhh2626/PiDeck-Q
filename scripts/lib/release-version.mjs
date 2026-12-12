@@ -2,6 +2,16 @@ const CORE_VERSION = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/;
 const NATIVE_VERSION = /^\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?$/;
 const REBUILD_NUMBER = /^[1-9]\d*$/;
 
+/** Compare numeric release series, including legacy v prefixes and numbered rebuilds. */
+export function isNewerStableTag(tag, base) {
+	const match = /^v?(\d+\.\d+\.\d+)(?:\.\d+)?$/.exec(tag);
+	if (!match) return false;
+	const previous = base.split(".").map(BigInt);
+	const current = match[1].split(".").map(BigInt);
+	const index = current.findIndex((part, i) => part !== previous[i]);
+	return index !== -1 && current[index] > previous[index];
+}
+
 /** Choose the next release tag in this manifest's series, including retired tag-only builds. */
 export function nextReleaseVersion(base, occupiedTags) {
 	if (typeof base !== "string" || !CORE_VERSION.test(base)) {

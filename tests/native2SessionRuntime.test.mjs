@@ -485,13 +485,18 @@ if (executable) {
 			assert.equal(cloned.payload.ok, true, JSON.stringify(cloned.payload));
 			assert.equal(cloned.payload.result.ok, true, JSON.stringify(cloned.payload));
 			assert.ok(fake.commands().some((entry) => entry.command === "clone"));
-			// Clone replaces the process identity: the previous generation is stale.
+			// The parent is detached; the same process now owns the child UUID.
 			const rebound = (await invoke("sessions:runtime-list")).payload.result[0];
+			assert.equal(rebound.sessionId, cloned.payload.result.value.targetSessionId);
+			assert.notEqual(rebound.sessionId, record.id);
+			assert.equal(rebound.agentId, target.agentId);
 			assert.equal(rebound.runtimeGeneration, target.runtimeGeneration + 1);
 			const staleAfterClone = await invoke("sessions:runtime-state", args);
-			assert.equal(staleAfterClone.payload.result.error.code, "SESSION_RUNTIME_CHANGED");
+			assert.equal(staleAfterClone.payload.result.error.code, "SESSION_RUNTIME_UNAVAILABLE");
+			const staleGeneration = await invoke("sessions:runtime-state", [{ ...target, sessionId: rebound.sessionId }]);
+			assert.equal(staleGeneration.payload.result.error.code, "SESSION_RUNTIME_CHANGED");
 
-			const current = [{ sessionId: record.id, agentId: rebound.agentId, runtimeGeneration: rebound.runtimeGeneration }];
+			const current = [{ sessionId: rebound.sessionId, agentId: rebound.agentId, runtimeGeneration: rebound.runtimeGeneration }];
 			const thinking = await invoke("sessions:runtime-set-thinking", [...current, "low"]);
 			assert.equal(thinking.payload.result.ok, true, JSON.stringify(thinking.payload));
 			const setThinking = fake.commands().filter((entry) => entry.command === "set_thinking_level");

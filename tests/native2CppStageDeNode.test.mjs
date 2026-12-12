@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 
 import { verifyBuildArtifacts } from "../scripts/verify-build-artifacts.mjs";
+import { WEBSEARCH_RUNTIME_FILES } from "./helpers/packagedExtensionFixture.mjs";
 import { connectPage, verifyPackagedStage } from "./helpers/native2PackagedHost.mjs";
 
 /**
@@ -60,6 +61,7 @@ const CHANGE_PROMPT_FILES = [
 	"extensions/pideck-q-subagents/src/runs/shared/child-loader-identity.ts",
 	"extensions/pideck-q-webfetch.ts",
 	"extensions/pideck-q-webfetch/dist/index.mjs",
+	...WEBSEARCH_RUNTIME_FILES.map((file) => `extensions/${file}`),
 ];
 
 const tempRoots = [];

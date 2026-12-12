@@ -329,7 +329,7 @@ export class FakeHost {
 	}
 }
 
-export function spawnBackend({ executable, hostPort, token, env = {}, cwd = process.cwd() }) {
+export function spawnBackend({ executable, hostPort, token, env = {}, cwd = process.cwd(), args = [] }) {
 	// A test that overrides PATH (e.g. to reach a fake npx) must not drop the Qt DLL
 	// directory: PiDeckBackend.exe imports Qt6Core/Network/Sql.dll and no DLL is deployed
 	// beside the executable, so losing this entry kills the process at load time and every
@@ -344,7 +344,7 @@ export function spawnBackend({ executable, hostPort, token, env = {}, cwd = proc
 	// Resolve overrides separately because replacing an existing object key does not move
 	// its insertion position. A duplicate ambient spelling must not outrank the caller.
 	const childPath = joinPathParts([qtBinDirectory(process.cwd(), { executable: resolve(cwd, executable) }), environmentPath(env, environmentPath(process.env))]);
-	const child = spawn(executable, [], {
+	const child = spawn(executable, args, {
 		windowsHide: true,
 		cwd,
 		env: {
@@ -390,6 +390,12 @@ async function settlesWithin(promise, timeoutMs) {
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/** Keep a live deadline while waiting, then cancel it as soon as the event arrives. */
+export async function awaitBackendEvent(promise, timeoutMs, message) {
+	if (!await settlesWithin(promise, timeoutMs)) throw new Error(message);
+	return promise;
 }
 
 /** Reap the backend before removing its fixture, including the forced-cleanup path. */
@@ -638,10 +644,15 @@ export class SseClient {
  * a project catalog. Nothing here touches a real user profile or repository.
  */
 export function backendFixtureSettings(settings = {}, environment = process.env) {
-	// A sandbox may permit TCP but deny Unix-domain sockets. Runtime/file suites
-	// can explicitly disable the unrelated singleton feature; tests of that feature
-	// must request singleInstance:true and still exercise the real local endpoint.
-	return { theme: "system", ...(environment.PIDECK_TEST_SINGLE_INSTANCE === "0" ? { singleInstance: false } : {}), ...settings };
+	return {
+		theme: "system",
+		// Most scenarios model a returning user. Don't scan the host's editor registry
+		// for each temporary profile. First-launch scenarios pass externalEditors: {}.
+		externalEditors: { vscode: { enabled: false, command: "fixture-editor" } },
+		// Sandboxes may disallow local sockets. Singleton scenarios explicitly opt in.
+		...(environment.PIDECK_TEST_SINGLE_INSTANCE === "0" ? { singleInstance: false } : {}),
+		...settings,
+	};
 }
 
 export function createBackendFixture({ projects = [], settings = {}, prefix = "pideck-native2-" } = {}) {
@@ -753,7 +764,7 @@ export function createFakePi(fixture, scenario, { repoRoot = process.cwd() } = {
  */
 export async function startBackendSession(
 	t,
-	{ projects = [], settings = {}, hostHandlers = {}, env = {}, prepare = null } = {},
+	{ projects = [], settings = {}, hostHandlers = {}, env = {}, prepare = null, backendArgs = [] } = {},
 ) {
 	const fixture = createBackendFixture({ projects, settings });
 	let resolvedSettings = settings;
@@ -791,6 +802,7 @@ export async function startBackendSession(
 		executable: resolveBackendExecutable(),
 		hostPort,
 		token: "parity-test-token",
+		args: backendArgs,
 		env: backendEnvFor(fixture, resolvedEnv),
 	});
 	const ready = await waitForRendererReady(host, 15_000, process_);
