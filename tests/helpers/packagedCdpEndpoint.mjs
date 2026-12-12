@@ -2,6 +2,30 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { ISOLATION_QUEUE_TIMEOUT_MS } from "./isolatedDesktop.mjs";
 
+/** Avoid hardware acceleration on Actions' virtual Windows display without changing the shipped app. */
+export function packagedBrowserArguments(env) {
+  const args = ["--remote-debugging-port=0", "--disable-features=CalculateNativeWinOcclusion",
+    "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"];
+  if (env.GITHUB_ACTIONS === "true") args.push("--disable-gpu");
+  return args.join(" ");
+}
+
+/** Only report facts about this launch's descendants, never command lines or debugger addresses. */
+function startupSummary(launch) {
+  if (!launch?.inspectProcesses) return "";
+  try {
+    const tree = launch.inspectProcesses();
+    const host = tree.some((row) => /^PiDeck-Q\.exe$/i.test(row.Name));
+    const backend = tree.some((row) => /^PiDeckBackend\.exe$/i.test(row.Name));
+    const browsers = tree.filter((row) => /^msedgewebview2\.exe$/i.test(row.Name));
+    const debug = browsers.some((row) => row.DebugPortZero === true);
+    const software = browsers.some((row) => row.SoftwareRendering === true);
+    return `, host=${host}, backend=${backend}, webview2=${browsers.length}, debugPortZero=${debug}, softwareRendering=${software}`;
+  } catch {
+    return ", process inspection unavailable";
+  }
+}
+
 /** Parse Chromium's endpoint from this launch's private profile, not a free-port guess. */
 export function readDebugEndpoint(path) {
   if (!path || !existsSync(path)) return null;
@@ -88,5 +112,5 @@ export async function connectFixturePage(_legacyPort, { timeoutMs = 120000, laun
   const profileCreated = Boolean(file && existsSync(dirname(file)));
   const portFileCreated = Boolean(file && existsSync(file));
   throw new Error(`Packaged WebView2 CDP timed out after ${timeoutMs}ms waiting for ${stage} ` +
-    `(profileCreated=${profileCreated}, portFileCreated=${portFileCreated})`);
+    `(profileCreated=${profileCreated}, portFileCreated=${portFileCreated}${startupSummary(launch)})`);
 }

@@ -10,7 +10,7 @@ import { browserTestPlan } from "../scripts/test-browser.mjs";
 import { encodeFrame, FakeHost } from "./helpers/native2BackendHarness.mjs";
 import { Cdp, waitForText, within } from "./helpers/native2PackagedHost.mjs";
 import { runInNewContext } from "node:vm";
-import { connectFixturePage, readDebugEndpoint } from "./helpers/packagedCdpEndpoint.mjs";
+import { connectFixturePage, readDebugEndpoint, packagedBrowserArguments } from "./helpers/packagedCdpEndpoint.mjs";
 import { isolatedDesktopCommand, ISOLATION_QUEUE_TIMEOUT_MS, ISOLATION_SELF_TEST_TIMEOUT_MS } from "./helpers/isolatedDesktop.mjs";
 import { nativeBuildPaths } from "./helpers/nativeBuildPaths.mjs";
 
@@ -102,6 +102,15 @@ test("private CDP discovery rejects a target that redirects commands away from l
   await assert.rejects(connectFixturePage(0, { launch, connectClient: () => assert.fail("foreign target was connected") }), /ownership mismatch/);
 });
 
+test("only Actions uses software rendering and both modes retain private CDP discovery", () => {
+  for (const github of [undefined, "false", "true"]) {
+    const args = packagedBrowserArguments({ GITHUB_ACTIONS: github }).split(" ");
+    assert.equal(args.includes("--disable-gpu"), github === "true");
+    assert.deepEqual(args.filter((arg) => arg.startsWith("--remote-debugging-port")), ["--remote-debugging-port=0"]);
+    assert.ok(!args.includes("--no-sandbox"));
+  }
+});
+
 /** Advance the deadline after one discovery attempt without waiting for a real boot timeout. */
 for (const stage of ["DevToolsActivePort", "/json/version", "/json/list", "page target", "page connection"]) {
   test(`packaged host timeout identifies ${stage} without leaking process output`, async (t) => {
@@ -113,6 +122,11 @@ for (const stage of ["DevToolsActivePort", "/json/version", "/json/list", "page 
     });
     if (stage === "DevToolsActivePort") {
       rmSync(launch.debugPortFile);
+      launch.inspectProcesses = () => [
+        { Name: "PiDeck-Q.exe" }, { Name: "PiDeckBackend.exe" },
+        { Name: "msedgewebview2.exe", DebugPortZero: true, SoftwareRendering: true },
+        { Name: "msedgewebview2.exe" }, { Name: "sensitive-test-marker" },
+      ];
       setImmediate(() => { expired = true; });
     }
     launch.output.stderr = "sensitive-test-marker";
@@ -121,6 +135,9 @@ for (const stage of ["DevToolsActivePort", "/json/version", "/json/list", "page 
       connectClient: () => { expired = true; throw new Error("sensitive-test-marker"); },
     }), (error) => {
       assert.ok(error.message.includes(stage), error.message);
+      if (stage === "DevToolsActivePort") {
+        assert.match(error.message, /host=true, backend=true, webview2=2, debugPortZero=true, softwareRendering=true/);
+      }
       assert.doesNotMatch(error.message, /sensitive-test-marker/);
       return true;
     });

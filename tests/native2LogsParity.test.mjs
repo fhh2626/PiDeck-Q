@@ -13,6 +13,7 @@ import { gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
+import { waitFor } from "./helpers/native2RestartableBackend.mjs";
 import {
 	createFakePi,
 	resolveBackendExecutable,
@@ -122,9 +123,7 @@ if (executable) {
 					};
 					mkdirSync(dirs.backendRpc, { recursive: true });
 					if (seed) seed(dirs);
-					// A fake pi is always present so startup tasks never record "pi version not
-					// probed" into today's app log; the seeded read comparison must see only the
-					// bytes the test wrote.
+					// Keep runtime launches isolated. Startup can still append settings logs.
 					fake = createFakePi(fixture, scenario ?? {});
 					return {
 						settings: { customPiPath: fake.shim, piRuntimePreference: "auto" },
@@ -250,22 +249,25 @@ if (executable) {
 		});
 
 		test("app log write, retention, size, clear and open-folder obey retention and audit contracts", async (t) => {
-			const session = await start(t, {
-				seed: (dirs) => {
-					for (let offset = 0; offset < 15; offset += 1) {
-						writeBoth(
-							[dirs.backendLogs],
-							`app-${formatDate(dayStart(offset))}.log`,
-							`${JSON.stringify({ id: `old-${offset}`, time: dayStart(offset) + 1_000, level: "info", scope: "seed", message: `day ${offset}` })}\n`,
-						);
-					}
-				},
-			});
+			const session = await start(t);
 			const size = () => session.invoke("logs:get-size");
 			const list = (query) => session.invoke("logs:list", [query]);
 
-
-			// The first write prunes both directories down to the newest 14 files.
+			// renderer.ready can precede the asynchronous settings write. Wait before
+			// seeding so only the tested write can prune the 15th file or follow clear.
+			await waitFor(async () => {
+				const startup = await list({ search: "Pi settings defaults check completed" });
+				assert.equal(startup.payload.ok, true);
+				return startup.payload.result.some((row) => row.scope === "settings" && row.message === "Pi settings defaults check completed");
+			}, "Pi settings startup did not finish before the log retention test");
+			for (let offset = 0; offset < 15; offset += 1) {
+				writeBoth(
+					[session.dirs.backendLogs],
+					`app-${formatDate(dayStart(offset))}.log`,
+					`${JSON.stringify({ id: `old-${offset}`, time: dayStart(offset) + 1_000, level: "info", scope: "seed", message: `day ${offset}` })}\n`,
+				);
+			}
+			assert.equal(listFiles(session.dirs.backendLogs).length, 15);
 			await session.invoke("renderer:log", ["warn", "renderer", "composer stalled", { reason: "timeout", attempt: 2 }]);
 			assert.equal(listFiles(session.dirs.backendLogs).length, 14, JSON.stringify(listFiles(session.dirs.backendLogs)));
 
@@ -274,7 +276,7 @@ if (executable) {
 			assert.equal(listFiles(session.dirs.backendLogs).length, 1);
 			assert.equal((await size()).payload.result, listFiles(session.dirs.backendLogs).reduce((sum, name) => sum + statSync(join(session.dirs.backendLogs, name)).size, 0));
 			const cleared = await list({});
-			assert.equal(cleared.payload.result.length, 1);
+			assert.equal(cleared.payload.result.length, 1, JSON.stringify(cleared.payload.result.map(({ scope, time }) => ({ scope, time }))));
 			assert.equal(cleared.payload.result[0].message, "Logs cleared");
 			assert.equal(cleared.payload.result[0].detail.files, 14);
 

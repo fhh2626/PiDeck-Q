@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { isolatedDesktopCommand } from "./isolatedDesktop.mjs";
-import { connectFixturePage } from "./packagedCdpEndpoint.mjs";
+import { connectFixturePage, packagedBrowserArguments } from "./packagedCdpEndpoint.mjs";
 
 import { childPathEnvironment, environmentPath } from "./native2BackendHarness.mjs";
 import { joinPathParts } from "./native2FakeProcess.mjs";
@@ -199,21 +199,23 @@ export function createHostFixture({ fakePi, prefix = "pideck-native2-package-", 
 }
 
 /** Every process on the machine with parent links, so descendants can be walked. */
-export function processTable() {
-	const script =
-		"Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,WorkingSetSize | ConvertTo-Json -Compress";
+export function processTable({ diagnostics = false } = {}) {
+	// Keep raw command lines inside PowerShell and only inspect WebView2 flags on timeout.
+	const flags = diagnostics ? String.raw`,@{n='DebugPortZero';e={$_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -match '(?:^|\s)--remote-debugging-port=0(?:\s|$)'}},@{n='SoftwareRendering';e={$_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -match '(?:^|\s)--disable-gpu(?:\s|$)'}}` : "";
+	const script = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,WorkingSetSize" + flags + " | ConvertTo-Json -Compress";
 	const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
 		encoding: "utf8",
 		windowsHide: true,
 		maxBuffer: 32 * 1024 * 1024,
+		timeout: diagnostics ? 5000 : undefined,
 	});
 	if (result.status !== 0) throw new Error(`process table unavailable: ${result.stderr}`);
 	const parsed = JSON.parse(result.stdout);
 	return Array.isArray(parsed) ? parsed : [parsed];
 }
 
-export function descendants(pid) {
-	const table = processTable();
+export function descendants(pid, options) {
+	const table = processTable(options);
 	const byParent = new Map();
 	for (const entry of table) {
 		const list = byParent.get(entry.ParentProcessId) ?? [];
@@ -258,7 +260,7 @@ export function launchHost({ stage, fixture, isolatedPath = true, extraEnv = {} 
 			WEBVIEW2_USER_DATA_FOLDER: fixture.webview2,
 			// Noninteractive windows are naturally occluded. Keep animation/timer work
 			// scheduled so CDP tests observe the same renderer as a foreground window.
-			WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=0 --disable-features=CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding",
+			WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: packagedBrowserArguments(process.env),
 		},
 		hostPath,
 	);
@@ -315,6 +317,7 @@ export function launchHost({ stage, fixture, isolatedPath = true, extraEnv = {} 
 		startedAt,
 		hostPath,
 		debugPortFile: join(fixture.webview2, "EBWebView", "DevToolsActivePort"),
+		inspectProcesses: () => descendants(child.pid, { diagnostics: true }),
 		kill: () => {
 			if (child.exitCode === null) child.kill();
 		},
