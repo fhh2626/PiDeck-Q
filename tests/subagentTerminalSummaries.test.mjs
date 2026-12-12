@@ -40,6 +40,50 @@ test("completed summaries never reroute evidence to a new provider with the same
 	assert.deepEqual(lookups, ["original/model-a"]);
 });
 
+test("live summaries exclude provider fallback diagnostics without changing progress notifications", { timeout: 8000 }, async (t) => {
+	const fixture = createFixture(graph, "fallback-evidence");
+	Object.assign(fixture.discoveredAgents[0], { model: "fixture/main", fallbackModels: ["fixture/next"] });
+	fixture.ctx.modelRegistry.getAvailable = () => ["main", "next"].map((id) => ({ provider: "fixture", id, api: "test" }));
+	const executor = graph.createSubagentExecutor(fixture.deps);
+	let announce, release;
+	const ready = new Promise((resolve) => { announce = resolve; });
+	const gate = new Promise((resolve) => { release = resolve; });
+	let attempts = 0;
+	setChildSessionFactory({ async create(launch) {
+		const first = ++attempts === 1;
+		let listener;
+		const messages = [];
+		return {
+			messages, modelId: launch.model,
+			subscribe(callback) { listener = callback; return () => {}; },
+			async prompt() {
+				if (first) throw new Error("connection reset PRIVATE PROVIDER DIAGNOSTIC");
+				const message = { role: "assistant", content: [{ type: "text", text: "SECOND ATTEMPT PROGRESS" }], stopReason: "toolUse", timestamp: Date.now() };
+				messages.push(message);
+				listener({ type: "message_end", message });
+				listener({ type: "tool_execution_start", toolCallId: "read-1", toolName: "read", args: {} });
+				announce();
+				await gate;
+			},
+			async abort() { release(); }, async dispose() {},
+		};
+	}, async dispose() {} });
+	t.after(() => { release(); setChildSessionFactory(undefined); });
+	const signal = new AbortController().signal;
+	const notices = [];
+	const original = executor.executePublic("work", { agent: "worker", task: "inspect", artifacts: false, output: false, acceptance: false }, signal,
+		(update) => notices.push(...(update.details.progress?.[0]?.recentOutput ?? [])), fixture.ctx);
+	try {
+		await Promise.race([ready, original]);
+		assert.equal(attempts, 2);
+		assert.match(notices.join("\n"), /PRIVATE PROVIDER DIAGNOSTIC/);
+		const [id] = fixture.state.foregroundControls.keys();
+		const report = await executor.executePublic("query", { action: "summary", id, usageBudget: { costUsd: { hard: 1 } } }, signal, undefined, fixture.ctx);
+		assert.match(text(report), /SECOND ATTEMPT PROGRESS/);
+		assert.doesNotMatch(text(report), /PRIVATE PROVIDER DIAGNOSTIC/);
+	} finally { release(); await original; }
+});
+
 test("live inference observes actual child progress and is canceled by a stop, never the reverse", { timeout: 8000 }, async (t) => {
 	const fixture = createFixture(graph, "live-inference");
 	const executor = graph.createSubagentExecutor(fixture.deps);

@@ -11,7 +11,7 @@ import { getArtifactsDir, getProjectArtifactPackagingWarning, getProjectSubagent
 import { createCapacityResilientJsonWriter } from "../../shared/capacity-resilient-json.ts";
 import { isStorageCapacityError } from "../../shared/file-system-retry.ts";
 import { resolveEffectiveThinking, toModelInfo, type ModelInfo } from "../../shared/model-info.ts";
-import { beginForegroundChild, claimForegroundDispatch, currentSessionForegroundControls, finishForegroundChild, foregroundSchedulingSettled, settleForegroundSchedulingOwner, updateForegroundChild, withForegroundExecutionOwner } from "./foreground-control.ts";
+import { beginForegroundChild, claimForegroundDispatch, currentSessionForegroundControls, finishForegroundChild, foregroundSchedulingSettled, recordSummaryOutput, settleForegroundSchedulingOwner, updateForegroundChild, withForegroundExecutionOwner } from "./foreground-control.ts";
 import { getLivePromptAudit, rewritePromptWithGuidance, updateLiveEffectivePrompt } from "./prompt-audit.ts";
 import { hasUnconfirmedForegroundExit, persistForegroundRunHistory, rememberIncompleteSummary, MAX_REMEMBERED_FOREGROUND_RUNS } from "./foreground-history.ts";
 import { deferForegroundCompletion, publishWorkflowCompletion } from "./deferred-completion.ts";
@@ -1665,6 +1665,7 @@ async function resumeForegroundRun(options: {
 			llmIntentArbiter: createTaskMutationArbiter(options.input.ctx),
 			recoveryBrief: createRecoveryBriefGenerator(options.input.ctx),
 			childRuntime: options.input.deps.childRuntime,
+			onSummaryOutput: (text) => recordSummaryOutput(foregroundControl, 0, text),
 			onChildSession: (controls) => {
 				childSessionControls = controls;
 				leaseHandle?.updateWriter({ state: "running", pid: process.pid });
@@ -3378,6 +3379,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 			llmIntentArbiter: createTaskMutationArbiter(ctx),
 			recoveryBrief: createRecoveryBriefGenerator(ctx),
 			childRuntime: deps.childRuntime,
+			onSummaryOutput: (text) => recordSummaryOutput(foregroundControl, 0, text),
 			onChildSession: (controls) => { childSessionControls = controls; },
 			context: data.contextPolicy.contextForAgent(params.agent!),
 			unknownAgentDiagnosticContext: data.unknownAgentDiagnosticContext,

@@ -214,13 +214,17 @@ export function beginForegroundChild(control: ForegroundRunControl, input: Begin
 	syncCurrentChild(control, child);
 }
 
+/** Keep child messages separate from UI progress, which also carries provider diagnostics. */
+export function recordSummaryOutput(control: ForegroundRunControl | undefined, index: number, text: string): void {
+	const child = control?.activeChildren?.get(index);
+	if (!child || child.outputMode === "file-only" || !text.trim()) return;
+	child.summaryProgress = [child.summaryProgress, text.slice(-4000)].filter(Boolean).join("\n").split("\n").slice(-8).join("\n").slice(-4000);
+}
+
 export function updateForegroundChild(control: ForegroundRunControl, index: number, progress: AgentProgress | undefined): void {
 	const child = control.activeChildren?.get(index);
 	if (!child) return;
 	copyProgress(child, progress);
-	if (child.outputMode !== "file-only" && progress?.recentOutput?.length) {
-		child.summaryProgress = progress.recentOutput.slice(-8).join("\n").slice(-4000);
-	}
 	child.updatedAt = Date.now();
 	syncCurrentChild(control, child);
 }

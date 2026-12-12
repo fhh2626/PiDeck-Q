@@ -55,7 +55,8 @@ function transcriptEvidence(state: SubagentState, cwd: string, runId: string, ag
 		const lines = transcript.events.flatMap((event) => {
 			if (event.kind === "assistant") return [`Assistant: ${bounded(event.text, 1500)}`];
 			if (event.kind === "tool") {
-				const result = bounded(event.error || event.output, 1000);
+				// The fleet error label is only the first line of a failed tool's output.
+				const result = bounded(event.output || event.error, 1000);
 				return [`Tool ${event.name}: ${event.status}${result ? `\n${result}` : ""}`];
 			}
 			return [];
@@ -104,7 +105,10 @@ function snapshot(state: SubagentState, sessionId: string, runId: string, index?
 	}
 	if (active && (!child || child.status === "detached")) {
 		const events = active.outputMode === "file-only" ? "" : transcriptEvidence(state, control?.cwd ?? state.baseCwd, runId, active.agent, selected);
-		const progress = events || bounded(active.summaryProgress, 4000);
+		// The transcript writer stops at its byte limit while live progress keeps advancing.
+		const recent = active.outputMode === "file-only" ? "" : bounded(active.summaryProgress, 4000);
+		const progress = events && recent && !events.includes(recent)
+			? `${events}\nRecent live output:\n${recent}` : events || recent;
 		const liveModel = progress && active.outputMode !== "file-only" ? active.liveSummary?.() : undefined;
 		return {
 			header: `Child ${runId} [${selected}] ${active.agent} (running, snapshot only)`,

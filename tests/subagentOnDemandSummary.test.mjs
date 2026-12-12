@@ -329,6 +329,43 @@ test("a recorded tool result survives a transcript-only checkpoint", async () =>
 	assert.match(text(result), /exit unconfirmed/i);
 });
 
+test("a transcript-only summary includes failure details after the tool output heading", async () => {
+	const { f, summary } = setup("tool-error-body");
+	seedCompletedForegroundRun(f, { runId: id });
+	const child = f.state.foregroundRuns.get(id).children[0];
+	Object.assign(child, { finalOutput: undefined, status: "failed", exitUnconfirmed: true });
+	f.state.parentSessionFile = f.parentSessionFile;
+	const root = getArtifactsDir(f.parentSessionFile, f.projectDir, f.state.artifactDirPreference);
+	fs.mkdirSync(root, { recursive: true });
+	fs.writeFileSync(getArtifactPaths(root, id, child.agent, 0).transcriptPath, JSON.stringify({
+		recordType: "message", role: "toolResult", toolName: "bash", isError: true, text: "Test run\nFAIL: missing dependency",
+	}) + "\n");
+	const result = await summary(id);
+	assert.match(text(result), /Tool bash: error/);
+	assert.match(text(result), /FAIL: missing dependency/);
+});
+
+test("live progress after the transcript fills is not hidden behind an old checkpoint", async () => {
+	const { createChildTranscriptWriter } = await import("../resources/extensions/pideck-q-subagents/src/shared/child-transcript.ts");
+	const { f, summary } = setup("filled-transcript");
+	f.state.parentSessionFile = f.parentSessionFile;
+	const root = getArtifactsDir(f.parentSessionFile, f.projectDir, f.state.artifactDirPreference);
+	const { transcriptPath } = getArtifactPaths(root, id, "worker", 0);
+	const writer = createChildTranscriptWriter({ transcriptPath, runId: id, agent: "worker", childIndex: 0, cwd: f.projectDir, source: "foreground", maxBytes: 2048 });
+	const write = (value) => writer.writeChildEvent({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: value }] } });
+	write("INITIAL CHECK");
+	write("x".repeat(3000));
+	write("FINAL CHECK FAILED");
+	const file = fs.readFileSync(transcriptPath, "utf8");
+	assert.match(file, /"recordType":"truncated"/);
+	assert.doesNotMatch(file, /FINAL CHECK FAILED/);
+	const activeChildren = new Map([[0, { agent: "worker", index: 0, summaryProgress: "FINAL CHECK FAILED" }]]);
+	f.state.foregroundControls.set(id, { runId: id, sessionId: f.parentSessionFile, activeChildren });
+	const result = await summary(id);
+	assert.match(text(result), /INITIAL CHECK/);
+	assert.match(text(result), /FINAL CHECK FAILED/);
+});
+
 test("a live summary keeps captured progress between child teardown and final receipt", async () => {
 	const { f, summary } = setup("during-teardown");
 	const scope = new AbortController();

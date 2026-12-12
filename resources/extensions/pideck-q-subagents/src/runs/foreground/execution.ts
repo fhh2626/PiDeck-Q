@@ -1194,6 +1194,7 @@ async function runSingleAttempt(
 					}
 					const assistantText = extractTextFromContent(evt.message.content);
 					appendRecentOutput(progress, assistantText.split("\n").slice(-10));
+					if (!evt.message.errorMessage) options.onSummaryOutput?.(assistantText);
 					// Final assistant message: start the settle drain window.
 					if (terminalAssistantStop) {
 						if (!evt.message.errorMessage && assistantText.trim()) assistantError = undefined;
@@ -1232,6 +1233,7 @@ async function runSingleAttempt(
 					result.toolBudget = toolBudgetState(options.toolBudget, progress.toolCount, pendingToolResult.tool);
 				}
 				appendRecentOutput(progress, resultText.split("\n").slice(-10));
+				options.onSummaryOutput?.(resultText);
 				const toolSnapshot = pendingToolResult;
 				pendingToolResult = undefined;
 				if (toolSnapshot?.mutates && didMutatingToolFail(resultText)) {
