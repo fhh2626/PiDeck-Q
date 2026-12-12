@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { hasGitHubRelease, previewArtifactName, promoteWindowsRelease, requireReleaseApproval } from "../scripts/publish-windows-release.mjs";
+import { hasGitHubRelease, promoteWindowsRelease, publishWindowsRelease } from "../scripts/publish-windows-release.mjs";
 
 const sha = "a".repeat(40);
 const version = "0.5.1.1";
@@ -27,25 +27,44 @@ function fixture(t, { tip = sha, tag = sha, reserveError, existing = [] } = {}) 
 	return { asset, calls, deps, args: { dir, digest, sha, notes: "Main changes", prerelease: false } };
 }
 
-test("publishing requires a human review of this environment and cannot replay an approval", () => {
-	const approval = { environments: [{ name: "windows-release" }], state: "approved", user: { type: "User" } };
-	assert.doesNotThrow(() => requireReleaseApproval([approval], "1"));
-	for (const reviews of [[], [{ ...approval, environments: [{ name: "staging" }] }],
-		[{ ...approval, state: "pending" }], [approval, { ...approval, state: "rejected" }],
-		[{ ...approval, user: { type: "Bot" } }]]) {
-		assert.throws(() => requireReleaseApproval(reviews, "1"), /No human approval/);
-	}
-	assert.throws(() => requireReleaseApproval([approval], "2"), /fresh workflow/);
-});
+const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const dispatch = { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", GITHUB_SHA: sha, GITHUB_REPOSITORY: "test/pideck" };
 
-test("only a successful main preview of the expected workflow and SHA qualifies", () => {
-	const preview = { workflow_id: 11, event: "workflow_dispatch", head_branch: "main", head_sha: sha,
-		status: "completed", conclusion: "success", run_attempt: 3 };
-	assert.equal(previewArtifactName(preview, 11, sha), "windows-release-zip-3");
-	for (const wrong of [{ workflow_id: 12 }, { event: "pull_request" }, { head_branch: "native2" },
-		{ head_sha: "b".repeat(40) }, { status: "in_progress" }, { conclusion: "failure" }, { run_attempt: 0 }]) {
-		assert.throws(() => previewArtifactName({ ...preview, ...wrong }, 11, sha), /successful Windows preview/);
-	}
+for (const prerelease of [false, true]) {
+	test(`one manual run publishes the built ZIP without a previous run or review (prerelease=${prerelease})`, async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "pideck-dispatch-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const asset = join(dir, `PiDeck-Q-${manifest.version}-win.zip`);
+		writeFileSync(asset, "build output");
+		const digest = createHash("sha256").update("build output").digest("hex");
+		const writes = [];
+		function fakeGh(args) {
+			const path = args[1];
+			if (path.includes("/releases?") || path.includes("/tags?")) return "";
+			if (path.includes("/git/ref/")) return JSON.stringify({ object: { type: "commit", sha } });
+			if (path.endsWith("/git/refs") || args[0] === "release") { writes.push(args); return ""; }
+			throw new Error(`Unexpected request: ${path}`);
+		}
+		const env = { ...dispatch, ZIP_SHA256: digest, PRERELEASE: String(prerelease), RELEASE_NOTES: prerelease ? "Custom changes" : "" };
+		await publishWindowsRelease(env, dir, fakeGh, ([cmd]) => cmd === "tag" ? "0.1.0" : "fix: example");
+		assert.equal(writes.length, 2);
+		assert.ok(writes[0].includes(`ref=refs/tags/${manifest.version}`) && writes[0].includes(`sha=${sha}`));
+		const release = writes[1];
+		assert.deepEqual(release.slice(0, 4), ["release", "create", manifest.version, asset]);
+		assert.equal(release[release.indexOf("--target") + 1], sha);
+		assert.ok(release.includes("--verify-tag") && release.includes("--generate-notes"));
+		assert.equal(release.includes("--latest"), !prerelease);
+		assert.equal(release.includes("--prerelease"), prerelease);
+		assert.ok(release[release.indexOf("--notes") + 1].includes(prerelease ? "Custom changes" : "fix: example"));
+	});
+}
+
+test("non-manual events, non-main refs and mismatched ZIP versions cannot publish", async (t) => {
+	const { args } = fixture(t);
+	const run = (overrides) => publishWindowsRelease({ ...dispatch, ZIP_SHA256: args.digest, RELEASE_NOTES: "Changes", ...overrides }, args.dir, () => assert.fail("unexpected GitHub request"));
+	await assert.rejects(run({ GITHUB_EVENT_NAME: "push" }), /workflow_dispatch/);
+	await assert.rejects(run({ GITHUB_REF: "refs/heads/native2" }), /main/);
+	await assert.rejects(run({}), /package.json/);
 });
 
 test("promote the exact smoke-tested ZIP and pin the release to the tested commit", async (t) => {
@@ -63,26 +82,45 @@ test("a wrong digest or advanced main cannot reserve a release tag", async (t) =
 
 test("an existing draft or tag-only collision never overwrites a release", async (t) => {
 	const first = fixture(t, { existing: [version] });
-	await assert.rejects(promoteWindowsRelease(first.args, first.deps), /new preview/);
+	await assert.rejects(promoteWindowsRelease(first.args, first.deps), /already exists/);
 	assert.deepEqual(first.calls, []);
 	const second = fixture(t, { reserveError: new Error("Reference already exists") });
-	await assert.rejects(promoteWindowsRelease(second.args, second.deps), /new preview/);
+	await assert.rejects(promoteWindowsRelease(second.args, second.deps), /Could not reserve/);
 	assert.deepEqual(second.calls, [["reserve", version, sha]]);
 });
 
-test("the release lookup filters paginated results before buffering the output", () => {
-	const longBody = "x".repeat(1024 * 1024 + 1);
-	const releases = [{ tag_name: version, draft: true, body: longBody }];
-	function fakeGh(args) {
+/** Model the narrow paginated GitHub CLI output, never buffering full release bodies. */
+function remote(tags, releases) {
+	return (args) => {
 		assert.equal(args[0], "api");
-		assert.equal(args[1], "repos/test/pideck/releases?per_page=100");
 		assert.ok(args.includes("--paginate"));
-		const [filter, target] = (args[args.indexOf("--jq") + 1] ?? "").match(/^\.\[\] \| select\(\.tag_name == ("[0-9.]+")\) \| \.tag_name$/) ?? [];
-		if (!filter) throw new Error("Unfiltered release history exceeds the subprocess output buffer");
-		return releases.filter((release) => release.tag_name === JSON.parse(target)).map((release) => release.tag_name).join("\n");
-	}
-	assert.equal(hasGitHubRelease("test/pideck", version, fakeGh), true);
-	assert.equal(hasGitHubRelease("test/pideck", "0.5.1.2", fakeGh), false);
+		const query = args[args.indexOf("--jq") + 1];
+		if (args[1].endsWith("/tags?per_page=100")) {
+			assert.equal(query, ".[].name");
+			return tags.join("\n");
+		}
+		assert.ok(args[1].endsWith("/releases?per_page=100"));
+		assert.equal(query, ".[] | [.tag_name, .draft, .prerelease] | @tsv");
+		return releases.map((row) => row.join("\t")).join("\n");
+	};
+}
+
+test("recheck equivalent tags, rebuilds and draft releases created while packaging", () => {
+	const check = (tags, releases) => hasGitHubRelease("test/pideck", "0.5.3", remote(tags, releases));
+	assert.equal(check(["v0.5.3"], []), true);
+	assert.equal(check(["0.5.3.2"], []), true);
+	assert.equal(check([], [["v0.5.3.1", true, false]]), true);
+	assert.equal(check([], [["0.5.3", false, true]]), true);
+	assert.equal(check(["0.5.30"], [["0.5.2", false, false]]), false);
+});
+
+test("a stable release cannot demote Latest, but a newer draft or prerelease does not block it", () => {
+	const repo = "test/pideck";
+	const newer = remote([], [["v0.5.10", false, false]]);
+	assert.throws(() => hasGitHubRelease(repo, "0.5.9", newer), /newer stable release/);
+	assert.equal(hasGitHubRelease(repo, "0.5.9", newer, true), false);
+	assert.equal(hasGitHubRelease(repo, "0.5.11", newer), false);
+	assert.equal(hasGitHubRelease(repo, "0.5.9", remote([], [["0.6.0", true, false], ["0.7.0", false, true]])), false);
 });
 
 test("a moved tag is detected before uploading the ZIP", async (t) => {

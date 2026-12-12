@@ -60,15 +60,11 @@ Qt ↔ Sidecar 使用本地 TCP 长度前缀 JSON；renderer ↔ Sidecar 使用�
 
 ## 通过 GitHub Actions 发布 Windows ZIP
 
-首次使用时，在 **Settings → Environments** 创建 `windows-release`，设置 **Required reviewers** 并将部署分支限制为 `main`。如果由同一人合并和审批，请允许本人审批。没有人工批准记录时，发布脚本会停止，不会创建标签。
+推送与合并不会触发发布工作流。进入 **Actions → Release Windows ZIP → Run workflow**，选择 `main`，保持默认勾选 `publish`，点击 **Run workflow** 一次即可。无需下载、填写校验值或再次审批。勾选 `prerelease` 可以发布预发布版。`release_notes` 留空时会从提交记录生成摘要，GitHub 另附自动生成的更新说明。
 
-向 `main` 正常推送或合并时，若 `package.json` 的稳定版本号升高，工作流会自动测试并构建 Windows ZIP。仅修改依赖或回退版本不会启动构建，版本已被占用时自动流程会停止。下载该次运行的 Artifacts，核对摘要中的变更和 ZIP 的 SHA-256，解压试用后点击 **Review deployments → windows-release → Approve and deploy**。工作流会自动使用本次构建的 ZIP、校验值和变更摘要，创建标签并发布 GitHub Release。GitHub 还会生成合并请求说明。
+工作流读取 `package.json` 的版本号，运行 `npm test` 和 `npm run pack`，压缩并检查 `PiDeck-Q-<版本>-win.zip`。发布任务只使用本次构建的 ZIP，核对版本、SHA-256 和 `main` 的提交后创建标签、发布 Release 并上传 ZIP。测试或校验失败、版本已占用、`main` 已推进时会停止。正式发布还会检查是否存在更高的正式版本，以免 Latest 指向旧版。上传失败可能留下标签或草稿，重试前请检查远端状态。
 
-手动预览仍可通过 **Actions → Release Windows ZIP → Run workflow** 从 `main` 或 `native2` 发起，保持 `publish` 未勾选。手动预览不会创建标签或 Release。
-
-预览先运行 `npm test`，再运行 `npm run pack`。版本来自所选提交的 `package.json`。仅在手动预览时，如果该版本已有标签或 Release，就在同一版本系列的最大编号上递增，例如从 `0.5.1` 到 `0.5.1.1`。后缀用于发布标签、`PiDeck-Q-<版本>-win.zip` 和原生版本号，仓库的 manifest 和锁文件保持不变。验证包时，在装有 WebView2 Runtime 和 [Microsoft Visual C++ x64 运行库](https://aka.ms/vc14/vc_redist.x64.exe) 的机器上解压并运行 `PiDeck-Q.exe`。
-
-如需手动发布或预发布，请先从 `main` 手动构建并试用预览包。然后从 `main` 发起新运行，勾选 `publish`，填写 `preview_run_id`、试跑 ZIP 的 `zip_sha256`（可在预览摘要中核对）和 `release_notes`，按需勾选 `prerelease`。手动发布同样需要环境审批。发布会下载并校验同一份 ZIP，不重新构建。不要通过 Re-run jobs 重用旧审批。若 `main` 已推进或标签已占用，请构建并试跑新预览。上传失败后标签可能保留，GitHub CLI 可能清理草稿，请先确认远端状态。建议通过仓库规则禁止更新或删除已创建的发布标签。
+只想生成预览包时取消勾选 `publish`。`native2` 始终只生成预览包。仅预览模式允许在版本被占用时自动追加构建编号，例如 `0.5.1.1`。原先分两次运行的 `preview_run_id` 和 `zip_sha256` 输入已移除，调用 API 的脚本也应改为一次触发。
 
 ## Pi 正则兼容性
 

@@ -4,16 +4,21 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { isReleaseIncrease, nativeBuildVersion, nextReleaseVersion } from "../scripts/lib/release-version.mjs";
+import { nativeBuildVersion, nextReleaseVersion } from "../scripts/lib/release-version.mjs";
+import { windowsReleaseNotes } from "../scripts/check-windows-release.mjs";
 
 const base = "0.5.1";
 
-test("automatic Windows builds require a numeric stable version increase", () => {
-	assert.equal(isReleaseIncrease("0.5.9", "0.5.10"), true);
-	assert.equal(isReleaseIncrease("0.9.9", "1.0.0"), true);
-	assert.equal(isReleaseIncrease("0.6.0", "0.5.99"), false);
-	assert.equal(isReleaseIncrease(base, base), false);
-	assert.throws(() => isReleaseIncrease(base, `${base}-beta`), /stable/);
+test("manual release notes work with or without a previous tag and skip release housekeeping", () => {
+	for (const [tags, range] of [["", "HEAD"], ["test\nv0.5.0\n0.4.0", "refs/tags/v0.5.0..HEAD"]]) {
+		const notes = windowsReleaseNotes(base, (args) => {
+			if (args[0] === "tag") return tags;
+			assert.equal(args.at(-1), range);
+			return `chore: release v${base}\nfix: restore tabs\n`;
+		});
+		assert.match(notes, /fix: restore tabs/);
+		assert.doesNotMatch(notes, /chore: release/);
+	}
 });
 
 test("automatic release planning refuses occupied versions instead of numbering a rebuild", () => {
