@@ -62,10 +62,57 @@ async function withHost(t, { isolatedPath = true, useNativeTitleBar } = {}) {
 
 /** Create the fixture project's agent through the real sidebar. */
 async function openAgent(cdp) {
-	assert.ok((await cdp.clickByText("fixture-project")) || (await cdp.clickByText("project")), "project row missing");
-	await waitFor(cdp, `Boolean([...document.querySelectorAll("button")].find((button) => !button.disabled && (button.getAttribute("aria-label") === "New Agent" || button.textContent.trim() === "New Agent")))`, { label: "New Agent control readiness" });
-	assert.ok((await cdp.clickByLabel("New Agent")) || (await cdp.clickByText("New Agent")), "New Agent control missing");
-	await waitFor(cdp, "Boolean(document.querySelector(\"[contenteditable='true']\"))", { label: "composer" });
+	// Selecting the project also toggles its tree and clears the session. Only
+	// use the active row's own button after React has committed the selection.
+	const project = `[...document.querySelectorAll('.project-group button')].find(button =>
+		['project', 'fixture-project'].includes(button.textContent.trim()))`;
+	assert.ok(await cdp.evaluate(`(() => {
+		const button = ${project};
+		if (!button) return false;
+		if (!button.closest('[data-active=true]')) button.click();
+		return true;
+	})()`), "project row missing");
+	const action = `(${project})?.closest('[data-active=true]')?.querySelector('button[aria-label="New Agent"]:enabled')`;
+	await waitFor(cdp, `Boolean(${action})`, { label: "New Agent control readiness" });
+	await waitForText(cdp, "Loading history sessions", { absent: true });
+	// A DOM click succeeds even when the row is still being laid out. Wait for
+	// a real hit target, then dispatch one gesture, never a second draft request.
+	const point = `(() => {
+		const button = ${action};
+		if (!button) return null;
+		const box = button.getBoundingClientRect();
+		const x = Math.floor(box.left + box.width / 2), y = Math.floor(box.top + box.height / 2);
+		return button.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+	})()`;
+	await waitFor(cdp, `Boolean(${point})`, { label: "New Agent hit target" });
+	const center = await cdp.evaluate(point);
+	assert.ok(center, "New Agent control missing");
+	await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...center });
+	const target = await cdp.evaluate(`(() => {
+		const button = ${action};
+		const hit = ${point};
+		if (!hit) return null;
+		button.addEventListener('click', event => { button.dataset.testTrusted = String(event.isTrusted); }, { once: true });
+		return hit;
+	})()`);
+	assert.ok(target, "New Agent moved out of view");
+	for (const type of ["mousePressed", "mouseReleased"]) {
+		await cdp.send("Input.dispatchMouseEvent", { type, ...target, button: "left", clickCount: 1 });
+	}
+	assert.equal(await cdp.evaluate(`(${action})?.dataset.testTrusted`), "true", "New Agent must receive real browser input");
+	try {
+		await waitFor(cdp, "Boolean(document.querySelector(\"[contenteditable='true']\"))", { label: "composer" });
+	} catch (error) {
+		const state = await cdp.evaluate(`({ active: Boolean(${action}),
+			dialog: Boolean(document.querySelector('[role=dialog]')),
+			editor: Boolean(document.querySelector('.ProseMirror')) })`).catch(() => null);
+		const catalog = await pageRpc(cdp, "sessions:catalog-list", ["fixture-project", { scan: false }]).catch(() => null);
+		const rows = catalog?.payload?.result;
+		throw new Error(`Composer unavailable: ${JSON.stringify({ state, sessions: Array.isArray(rows) ? rows.length : null })}`, { cause: error });
+	}
+	const catalog = await pageRpc(cdp, "sessions:catalog-list", ["fixture-project", { scan: false }]);
+	assert.equal(catalog.payload.ok, true);
+	assert.equal(catalog.payload.result.length, 1, "one click must create exactly one draft");
 }
 
 /** Answer the pending ask card through the real card controls, exactly like a user would. */

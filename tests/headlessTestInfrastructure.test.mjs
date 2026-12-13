@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { connect } from "node:net";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -10,7 +11,7 @@ import { browserTestPlan } from "../scripts/test-browser.mjs";
 import { encodeFrame, FakeHost } from "./helpers/native2BackendHarness.mjs";
 import { Cdp, waitForText, within } from "./helpers/native2PackagedHost.mjs";
 import { runInNewContext } from "node:vm";
-import { connectFixturePage, readDebugEndpoint } from "./helpers/packagedCdpEndpoint.mjs";
+import { connectFixturePage, readDebugEndpoint, packagedBrowserArguments } from "./helpers/packagedCdpEndpoint.mjs";
 import { isolatedDesktopCommand, ISOLATION_QUEUE_TIMEOUT_MS, ISOLATION_SELF_TEST_TIMEOUT_MS } from "./helpers/isolatedDesktop.mjs";
 import { nativeBuildPaths } from "./helpers/nativeBuildPaths.mjs";
 
@@ -89,6 +90,31 @@ async function debugFixture(t, browserId = "owned-browser", pageHost = "127.0.0.
   return { requests, debugPortFile, child: { exitCode: null }, output: {} };
 }
 
+test("CDP discovery waits for the Windows writer to release DevToolsActivePort", {
+  skip: process.platform !== "win32", timeout: 15_000,
+}, async (t) => {
+  const launch = await debugFixture(t);
+  // Reproduce the short interval in which the file exists but is not shareable.
+  const writer = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    $file = [IO.File]::Open($env:PORT_FILE, 'Open', 'ReadWrite', 'None')
+    try { [Console]::WriteLine('locked'); [void][Console]::ReadLine() } finally { $file.Dispose() }
+  `], { windowsHide: true, timeout: 10_000, env: { ...process.env, PORT_FILE: launch.debugPortFile } });
+  const closed = once(writer, "close");
+  try {
+    const ready = await Promise.race([once(writer.stdout, "data"), closed.then(() => null)]);
+    assert.ok(ready, "the test writer must still hold the file");
+    assert.equal(readDebugEndpoint(launch.debugPortFile), null);
+    const pending = connectFixturePage(0, { launch, timeoutMs: 5000, connectClient: () => "connected" });
+    writer.stdin.end("release\n");
+    assert.equal((await pending).cdp, "connected");
+  } finally {
+    if (!writer.stdin.writableEnded) writer.stdin.end();
+    await closed;
+  }
+  assert.deepEqual(launch.requests, ["/json/version", "/json/list"]);
+});
+
 test("a foreign server on the advertised port never receives CDP commands", async (t) => {
   const launch = await debugFixture(t, "foreign-browser");
   let connected = false;
@@ -101,6 +127,48 @@ test("private CDP discovery rejects a target that redirects commands away from l
   const launch = await debugFixture(t, "owned-browser", "example.invalid");
   await assert.rejects(connectFixturePage(0, { launch, connectClient: () => assert.fail("foreign target was connected") }), /ownership mismatch/);
 });
+
+test("only Actions uses software rendering and both modes retain private CDP discovery", () => {
+  for (const github of [undefined, "false", "true"]) {
+    const args = packagedBrowserArguments({ GITHUB_ACTIONS: github }).split(" ");
+    assert.equal(args.includes("--disable-gpu"), github === "true");
+    assert.deepEqual(args.filter((arg) => arg.startsWith("--remote-debugging-port")), ["--remote-debugging-port=0"]);
+    assert.ok(!args.includes("--no-sandbox"));
+  }
+});
+
+/** Advance the deadline after one discovery attempt without waiting for a real boot timeout. */
+for (const stage of ["DevToolsActivePort", "/json/version", "/json/list", "page target", "page connection"]) {
+  test(`packaged host timeout identifies ${stage} without leaking process output`, async (t) => {
+    let expired = false;
+    const launch = await debugFixture(t, "owned-browser", "127.0.0.1", (request, response) => {
+      if (request.url === stage) { expired = true; response.destroy(); return true; }
+      if (stage === "page target" && request.url === "/json/list") { expired = true; response.end("[]"); return true; }
+      return false;
+    });
+    if (stage === "DevToolsActivePort") {
+      rmSync(launch.debugPortFile);
+      launch.inspectProcesses = () => [
+        { Name: "PiDeck-Q.exe" }, { Name: "PiDeckBackend.exe" },
+        { Name: "msedgewebview2.exe", DebugPortZero: true, SoftwareRendering: true },
+        { Name: "msedgewebview2.exe" }, { Name: "sensitive-test-marker" },
+      ];
+      setImmediate(() => { expired = true; });
+    }
+    launch.output.stderr = "sensitive-test-marker";
+    await assert.rejects(connectFixturePage(0, {
+      launch, timeoutMs: 5000, now: () => expired ? Number.MAX_SAFE_INTEGER : Date.now(),
+      connectClient: () => { expired = true; throw new Error("sensitive-test-marker"); },
+    }), (error) => {
+      assert.ok(error.message.includes(stage), error.message);
+      if (stage === "DevToolsActivePort") {
+        assert.match(error.message, /host=true, backend=true, webview2=2, debugPortZero=true, softwareRendering=true/);
+      }
+      assert.doesNotMatch(error.message, /sensitive-test-marker/);
+      return true;
+    });
+  });
+}
 
 test("private CDP discovery retries transient list and connection failures", async (t) => {
   let listFailures = 0;
@@ -219,6 +287,19 @@ test("ordinary CDP text assertions still fail when the document body is missing"
 });
 
 const launcher = nativeBuildPaths("PiDeck-IsolatedDesktop").map((path) => resolve(path)).find(existsSync);
+test("the packaged CI launcher runs a private desktop with medium integrity and no administrator rights", {
+  skip: process.platform !== "win32" || (!launcher && process.env.PIDECK_REQUIRE_BACKEND_TESTS !== "1"),
+}, () => {
+  assert.ok(launcher, "Build PiDeck-IsolatedDesktop before required native tests");
+  const result = spawnSync(launcher, ["--standard-user", "--self-test"], {
+    encoding: "utf8", windowsHide: true, timeout: ISOLATION_SELF_TEST_TIMEOUT_MS,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /private HWND and clipboard verified/);
+  assert.match(result.stdout, /medium integrity and non-admin verified/);
+  assert.match(result.stdout, /private station and desktop access verified/);
+});
+
 test("native isolation runs real HWND and clipboard checks away from the interactive station", {
   skip: process.platform !== "win32" || (!launcher && process.env.PIDECK_REQUIRE_BACKEND_TESTS !== "1"),
 }, () => {

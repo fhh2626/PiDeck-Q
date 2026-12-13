@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { isolatedDesktopCommand } from "./isolatedDesktop.mjs";
-import { connectFixturePage } from "./packagedCdpEndpoint.mjs";
+import { connectFixturePage, packagedBrowserArguments } from "./packagedCdpEndpoint.mjs";
 
 import { childPathEnvironment, environmentPath } from "./native2BackendHarness.mjs";
 import { joinPathParts } from "./native2FakeProcess.mjs";
@@ -175,7 +175,8 @@ export function createHostFixture({ fakePi, prefix = "pideck-native2-package-", 
 			// the fixture must not depend on the real `pi` being installed on this machine.
 			piEnvironmentChecked: true,
 			piInstall: { command: piExecutable, version: "0.79.0", runtimeKind: "typescript" },
-			customPiPath: "",
+			// A silent startup re-check must resolve the same fixture on a clean runner.
+			customPiPath: piExecutable,
 			enableNotifications: false,
 			useNativeTitleBar,
 			closeToTray: false,
@@ -199,21 +200,23 @@ export function createHostFixture({ fakePi, prefix = "pideck-native2-package-", 
 }
 
 /** Every process on the machine with parent links, so descendants can be walked. */
-export function processTable() {
-	const script =
-		"Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,WorkingSetSize | ConvertTo-Json -Compress";
+export function processTable({ diagnostics = false } = {}) {
+	// Keep raw command lines inside PowerShell and only inspect WebView2 flags on timeout.
+	const flags = diagnostics ? String.raw`,@{n='DebugPortZero';e={$_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -match '(?:^|\s)--remote-debugging-port=0(?:\s|$)'}},@{n='SoftwareRendering';e={$_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -match '(?:^|\s)--disable-gpu(?:\s|$)'}}` : "";
+	const script = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,WorkingSetSize" + flags + " | ConvertTo-Json -Compress";
 	const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
 		encoding: "utf8",
 		windowsHide: true,
 		maxBuffer: 32 * 1024 * 1024,
+		timeout: diagnostics ? 5000 : undefined,
 	});
 	if (result.status !== 0) throw new Error(`process table unavailable: ${result.stderr}`);
 	const parsed = JSON.parse(result.stdout);
 	return Array.isArray(parsed) ? parsed : [parsed];
 }
 
-export function descendants(pid) {
-	const table = processTable();
+export function descendants(pid, options) {
+	const table = processTable(options);
 	const byParent = new Map();
 	for (const entry of table) {
 		const list = byParent.get(entry.ParentProcessId) ?? [];
@@ -253,12 +256,14 @@ export function launchHost({ stage, fixture, isolatedPath = true, extraEnv = {} 
 			...process.env,
 			PIDECK_USER_DATA: fixture.userData,
 			PIDECK_HOME: fixture.piHome,
+			PIDECK_HOST_HOME: fixture.piHome,
+			PI_CODING_AGENT_DIR: join(fixture.piHome, ".pi", "agent"),
 			PIDECK_REGISTER_DESKTOP_INTEGRATION: "0",
 			FAKE_PI_LOG: fixture.piTrafficLog,
 			WEBVIEW2_USER_DATA_FOLDER: fixture.webview2,
 			// Noninteractive windows are naturally occluded. Keep animation/timer work
 			// scheduled so CDP tests observe the same renderer as a foreground window.
-			WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=0 --disable-features=CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding",
+			WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: packagedBrowserArguments(process.env),
 		},
 		hostPath,
 	);
@@ -269,7 +274,10 @@ export function launchHost({ stage, fixture, isolatedPath = true, extraEnv = {} 
 	// Re-applied through the helper so an override cannot reintroduce a second, case-variant
 	// search-path entry next to the isolated one.
 	const isolated = isolatedDesktopCommand(host);
-	const child = spawn(isolated.command, isolated.args, {
+	// Hosted Windows runners are admins. WebView2 needs a non-elevated host to
+	// honor the private profile's browser arguments, including dynamic CDP.
+	const args = process.env.GITHUB_ACTIONS === "true" ? ["--standard-user", ...isolated.args] : isolated.args;
+	const child = spawn(isolated.command, args, {
 		windowsHide: true,
 		cwd: fixture.project,
 		env: childPathEnvironment({ ...environment, ...extraEnv }, environmentPath(extraEnv, hostPath)),
@@ -315,6 +323,7 @@ export function launchHost({ stage, fixture, isolatedPath = true, extraEnv = {} 
 		startedAt,
 		hostPath,
 		debugPortFile: join(fixture.webview2, "EBWebView", "DevToolsActivePort"),
+		inspectProcesses: () => descendants(child.pid, { diagnostics: true }),
 		kill: () => {
 			if (child.exitCode === null) child.kill();
 		},
