@@ -2,6 +2,7 @@
 // window station, never the user's interactive desktop. No production startup flag.
 #ifdef _WIN32
 #include <windows.h>
+#include <sddl.h>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -96,6 +97,30 @@ bool makeStandardToken(Token &child, const char *&operation)
     return SetTokenInformation(child.value, TokenIntegrityLevel, &label, sizeof(label) + size);
 }
 
+/** Do not rely on an elevated creator's default ACL: the child cannot use an
+ * Administrators grant. Scope both objects to this account and SYSTEM, and
+ * label them at the child's integrity level. Never edit an existing station. */
+struct PrivateUiAccess {
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+    ~PrivateUiAccess() { if (attributes.lpSecurityDescriptor) LocalFree(attributes.lpSecurityDescriptor); }
+
+    bool initialize()
+    {
+        Token token;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value)) return false;
+        alignas(TOKEN_USER) BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+        DWORD size = 0;
+        if (!GetTokenInformation(token.value, TokenUser, buffer, sizeof(buffer), &size)) return false;
+        LPWSTR user = nullptr;
+        if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(buffer)->User.Sid, &user)) return false;
+        const std::wstring descriptor = std::wstring(L"D:P(A;;GA;;;SY)(A;;GA;;;") + user
+            + L")S:(ML;;NW;;;ME)";
+        LocalFree(user);
+        return ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor.c_str(), SDDL_REVISION_1,
+                                                                   &attributes.lpSecurityDescriptor, nullptr);
+    }
+};
+
 /** Child probe proves that real windows and clipboard work outside WinSta0. */
 int probe(bool standardUser)
 {
@@ -109,6 +134,18 @@ int probe(bool standardUser)
         || (flags.dwFlags & WSF_VISIBLE)
         || objectName(GetThreadDesktop(GetCurrentThreadId())).find(L"PiDeck-") != 0)
         return fail("isolation verification");
+    if (standardUser) {
+        // Reopen by name as a descendant would, without inherited UI handles.
+        HWINSTA station = OpenWindowStationW(objectName(GetProcessWindowStation()).c_str(), FALSE,
+                                              WINSTA_ACCESSCLIPBOARD | WINSTA_READATTRIBUTES);
+        if (!station) return fail("probe station access");
+        CloseWindowStation(station);
+        HDESK desktop = OpenDesktopW(objectName(GetThreadDesktop(GetCurrentThreadId())).c_str(),
+                                     0, FALSE, DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
+        if (!desktop) return fail("probe desktop access");
+        CloseDesktop(desktop);
+        std::puts("private station and desktop access verified");
+    }
     HWND window = CreateWindowExW(0, L"STATIC", L"Isolated test probe", WS_OVERLAPPEDWINDOW,
                                   0, 0, 320, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!window) return fail("probe HWND");
@@ -171,11 +208,18 @@ int wmain(int argc, wchar_t **argv)
     }
     const HWINSTA originalStation = GetProcessWindowStation();
     const std::wstring originalName = objectName(originalStation);
-    // Let Windows allocate the caller's noninteractive station. Unprivileged
-    // accounts cannot create arbitrary named stations on all Windows editions.
+    const std::wstring desktopLeaf = L"PiDeck-" + std::to_wstring(GetCurrentProcessId())
+        + L"-" + std::to_wstring(GetTickCount64());
+    PrivateUiAccess access;
+    if (standardUser && !access.initialize()) return fail("private UI security descriptor");
+    SECURITY_ATTRIBUTES *attributes = standardUser ? &access.attributes : nullptr;
+    // Only administrators may explicitly name a station. Use a fresh one on
+    // elevated runners rather than reusing the elevated per-logon station.
+    const bool dedicated = standardUser && !isStandardUser(GetCurrentProcess());
     std::wstring stationName;
     Isolation isolation;
-    isolation.station = CreateWindowStationW(nullptr, 0, WINSTA_ALL_ACCESS, nullptr);
+    isolation.station = CreateWindowStationW(dedicated ? desktopLeaf.c_str() : nullptr,
+                                             dedicated ? CWF_CREATE_ONLY : 0, WINSTA_ALL_ACCESS, attributes);
     if (isolation.station) stationName = objectName(isolation.station);
     if (!isolation.station) {
         const DWORD error = GetLastError();
@@ -197,10 +241,8 @@ int wmain(int argc, wchar_t **argv)
     const DWORD lock = WaitForSingleObject(isolation.mutex, kQueueTimeoutMs);
     if (lock != WAIT_OBJECT_0 && lock != WAIT_ABANDONED) return fail("isolation mutex deadline");
     isolation.ownsMutex = true;
-    const std::wstring desktopLeaf = L"PiDeck-" + std::to_wstring(GetCurrentProcessId())
-        + L"-" + std::to_wstring(GetTickCount64());
     if (!SetProcessWindowStation(isolation.station)) return fail("SetProcessWindowStation");
-    isolation.desktop = CreateDesktopW(desktopLeaf.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    isolation.desktop = CreateDesktopW(desktopLeaf.c_str(), nullptr, nullptr, 0, GENERIC_ALL, attributes);
     const DWORD creationError = GetLastError();
     if (!SetProcessWindowStation(originalStation)) return fail("restore window station");
     if (!isolation.desktop) { SetLastError(creationError); return fail("CreateDesktop"); }

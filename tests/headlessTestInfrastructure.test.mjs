@@ -271,6 +271,7 @@ test("the packaged CI launcher runs a private desktop with medium integrity and 
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /private HWND and clipboard verified/);
   assert.match(result.stdout, /medium integrity and non-admin verified/);
+  assert.match(result.stdout, /private station and desktop access verified/);
 });
 
 test("native isolation runs real HWND and clipboard checks away from the interactive station", {
