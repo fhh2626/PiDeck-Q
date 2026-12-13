@@ -6,6 +6,7 @@
 #include "fs/ExternalFileCapabilities.h"
 #include "fs/TrashHelper.h"
 #include "os/EditorDetection.h"
+#include "process/BackgroundWork.h"
 #include "process/CmdLine.h"
 
 #include <QDateTime>
@@ -174,14 +175,40 @@ void registerOsChannels(ChannelRegistry &registry, ChannelServices &services)
         return editordetect::listConfiguredEditors(readSettings(services));
     });
 
-    registry.add(QStringLiteral("editors:redetect"), [&services](const QJsonArray &) {
-        const QJsonArray detected = editordetect::detectEditors();
-        const QJsonObject current = readSettings(services).value(QStringLiteral("externalEditors")).toObject();
-        return writeSettings(services, QJsonObject{
-                                           {QStringLiteral("externalEditors"),
-                                            editordetect::mergeDetectedEditors(current, detected)},
-                                       });
-    });
+    // Windows editor discovery walks registry/filesystem paths and can be slow under load;
+    // run detection on the startup probe lane so it never freezes the Qt main thread or
+    // stalls foreground RPC/SSE requests (such as creating a new session draft).
+    registry.addAsync(QStringLiteral("editors:redetect"),
+                      [&services](const QJsonArray &, ChannelResponder responder) {
+                          const QString path = settingsPath(services);
+                          const bool queued = background::runStartupProbe(
+                              []() -> QJsonValue { return editordetect::detectEditors(); },
+                              [path, responder](background::Outcome outcome) mutable {
+                                  if (!outcome.ok) {
+                                      responder.reject(outcome.error.isEmpty()
+                                                           ? QStringLiteral("Editor detection failed")
+                                                           : outcome.error);
+                                      return;
+                                  }
+                                  const QJsonArray detected = outcome.value.toArray();
+                                  const QJsonObject current = readSettingsCatalog(path)
+                                                                  .settings.value(QStringLiteral("externalEditors"))
+                                                                  .toObject();
+                                  const SettingsCatalogRead updated = updateSettingsCatalog(
+                                      path, QJsonObject{{QStringLiteral("externalEditors"),
+                                                         editordetect::mergeDetectedEditors(current, detected)}});
+                                  if (!updated.ok) {
+                                      responder.reject(updated.error.isEmpty()
+                                                           ? QStringLiteral("Unable to save settings")
+                                                           : updated.error);
+                                      return;
+                                  }
+                                  responder.resolve(updated.settings);
+                              });
+                          if (!queued) {
+                              responder.reject(QStringLiteral("Backend is shutting down"));
+                          }
+                      });
 
     registry.add(QStringLiteral("editors:update"), [&services](const QJsonArray &args) {
         const QString editorId = channels::stringArg(args, 0);

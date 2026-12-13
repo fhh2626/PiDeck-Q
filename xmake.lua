@@ -161,7 +161,7 @@ target("PiDeckBackend")
         -- compiler must read sources and emit literals as UTF-8 rather than the
         -- machine's ANSI code page.
         add_cxxflags("/utf-8", "/Zc:__cplusplus", {force = true})
-        add_syslinks("ws2_32", "psapi")
+        add_syslinks("ws2_32", "psapi", "advapi32")
     end
 
 -- Operation-boundary path-race regressions; QCoreApplication only, no windows.
