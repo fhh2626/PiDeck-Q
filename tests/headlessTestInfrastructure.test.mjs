@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { connect } from "node:net";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -88,6 +89,31 @@ async function debugFixture(t, browserId = "owned-browser", pageHost = "127.0.0.
   writeFileSync(debugPortFile, `${server.address().port}\n/devtools/browser/owned-browser\n`);
   return { requests, debugPortFile, child: { exitCode: null }, output: {} };
 }
+
+test("CDP discovery waits for the Windows writer to release DevToolsActivePort", {
+  skip: process.platform !== "win32", timeout: 15_000,
+}, async (t) => {
+  const launch = await debugFixture(t);
+  // Reproduce the short interval in which the file exists but is not shareable.
+  const writer = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    $file = [IO.File]::Open($env:PORT_FILE, 'Open', 'ReadWrite', 'None')
+    try { [Console]::WriteLine('locked'); [void][Console]::ReadLine() } finally { $file.Dispose() }
+  `], { windowsHide: true, timeout: 10_000, env: { ...process.env, PORT_FILE: launch.debugPortFile } });
+  const closed = once(writer, "close");
+  try {
+    const ready = await Promise.race([once(writer.stdout, "data"), closed.then(() => null)]);
+    assert.ok(ready, "the test writer must still hold the file");
+    assert.equal(readDebugEndpoint(launch.debugPortFile), null);
+    const pending = connectFixturePage(0, { launch, timeoutMs: 5000, connectClient: () => "connected" });
+    writer.stdin.end("release\n");
+    assert.equal((await pending).cdp, "connected");
+  } finally {
+    if (!writer.stdin.writableEnded) writer.stdin.end();
+    await closed;
+  }
+  assert.deepEqual(launch.requests, ["/json/version", "/json/list"]);
+});
 
 test("a foreign server on the advertised port never receives CDP commands", async (t) => {
   const launch = await debugFixture(t, "foreign-browser");

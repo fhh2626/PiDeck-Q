@@ -28,8 +28,16 @@ function startupSummary(launch) {
 
 /** Parse Chromium's endpoint from this launch's private profile, not a free-port guess. */
 export function readDebugEndpoint(path) {
-  if (!path || !existsSync(path)) return null;
-  const text = readFileSync(path, "utf8");
+  if (!path) return null;
+  let text;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    // Chromium can publish the filename before releasing its Windows write
+    // handle. Let the existing boot deadline bound both transient states.
+    if (error.code === "ENOENT" || error.code === "EBUSY") return null;
+    throw error;
+  }
   if (text.length > 16384) throw new Error("Invalid private CDP endpoint file");
   const fields = text.trim().split(/\r?\n/);
   if (fields.length < 2) return null;
