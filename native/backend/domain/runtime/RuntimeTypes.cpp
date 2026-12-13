@@ -116,6 +116,16 @@ CommandError classifyFailure(const QString &message, const QString &explicitCode
         return error;
     }
 
+    // A dead or non-starting pi process may include arbitrary stderr text (such as
+    // "Cannot find module" / "not found"); keep it as a command failure instead of
+    // letting substring heuristics misclassify it as SESSION_NOT_FOUND or busy.
+    if (lower.startsWith(QStringLiteral("pi exited"))
+        || lower.startsWith(QStringLiteral("pi is not running"))
+        || lower.startsWith(QStringLiteral("pi process failed to start"))) {
+        error.code = QString::fromLatin1(errorcode::kCommandFailed);
+        return error;
+    }
+
     // Message/entry failures are recognised before the generic "not found" branch,
     // otherwise a missing message is reported as "session no longer exists".
     const bool mentionsMessage = lower.contains(QStringLiteral("message not found"))

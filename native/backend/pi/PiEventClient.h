@@ -84,6 +84,8 @@ public:
 
     /** Bounded stderr tail kept for diagnostics; never contains prompts or paths. */
     QString stderrTail() const { return m_stderrTail; }
+    /** Diagnostic reason when rejecting an RPC against an already-exited process. */
+    QString notRunningReason() const;
 
     static constexpr int kMaxLineBytes = 64 * 1024 * 1024;
 
@@ -93,6 +95,7 @@ private:
     };
 
     void consumeStdout();
+    void consumeStderr();
     void dispatchLine(const QByteArray &line);
     void invokeGuarded(const ResponseHandler &handler, const QJsonObject &message);
     void reportHandlerFailure(const char *what);
@@ -106,4 +109,5 @@ private:
     StderrHandler m_stderrHandler;
     LogHandler m_logHandler;
     QString m_stderrTail;
+    bool m_abnormalExit = false;
 };

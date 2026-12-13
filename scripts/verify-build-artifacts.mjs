@@ -139,28 +139,35 @@ export async function verifyBuildArtifacts({ repoRoot = process.cwd(), outDir, r
 	const artifactRoot = await exists(join(output, "app", EXPECTED_ENTRIES.index))
 		? join(output, "app")
 		: output;
-	const extensionUndiciPackage = join(output, "resources", "extensions", "node_modules", "undici", "package.json");
-	const extensionAcornPackage = join(output, "resources", "extensions", "node_modules", "acorn", "package.json");
-	const extensionAcornDist = join(output, "resources", "extensions", "node_modules", "acorn", "dist", "acorn.js");
 	if (await exists(join(output, "resources", "extensions"))) {
-		if (!(await exists(extensionUndiciPackage))) {
-			errors.push(`Missing packaged extension dependency: ${extensionUndiciPackage}`);
-		} else {
-			checked.push(extensionUndiciPackage);
-		}
-		if (!(await exists(extensionAcornPackage))) {
-			errors.push(`Missing packaged extension dependency: ${extensionAcornPackage}`);
-		} else {
-			checked.push(extensionAcornPackage);
-		}
-		if (!(await exists(extensionAcornDist))) {
-			errors.push(`Missing packaged extension dependency: ${extensionAcornDist}`);
-		} else {
-			const acornDistInfo = await stat(extensionAcornDist);
-			if (!acornDistInfo.isFile() || acornDistInfo.size === 0) {
-				errors.push(`Empty or invalid acorn runtime file: ${extensionAcornDist}`);
-			} else {
-				checked.push(extensionAcornDist);
+		const extensionModulesRoot = join(output, "resources", "extensions", "node_modules");
+		const extensionPackageChecks = [
+			{ name: "undici", requiredFiles: ["package.json"], nonEmptyRuntimeFiles: [] },
+			{ name: "acorn", requiredFiles: ["package.json"], nonEmptyRuntimeFiles: ["dist/acorn.js"] },
+			{ name: "yaml", requiredFiles: ["package.json"], nonEmptyRuntimeFiles: ["dist/index.js"] },
+			{ name: "jiti", requiredFiles: ["package.json"], nonEmptyRuntimeFiles: ["lib/jiti.mjs", "dist/jiti.cjs"] },
+		];
+		for (const pkg of extensionPackageChecks) {
+			for (const rel of pkg.requiredFiles) {
+				const filePath = join(extensionModulesRoot, pkg.name, rel);
+				if (!(await exists(filePath))) {
+					errors.push(`Missing packaged extension dependency: ${filePath}`);
+				} else {
+					checked.push(filePath);
+				}
+			}
+			for (const rel of pkg.nonEmptyRuntimeFiles) {
+				const filePath = join(extensionModulesRoot, pkg.name, rel);
+				if (!(await exists(filePath))) {
+					errors.push(`Missing packaged extension dependency: ${filePath}`);
+				} else {
+					const info = await stat(filePath);
+					if (!info.isFile() || info.size === 0) {
+						errors.push(`Empty or invalid ${pkg.name} runtime file: ${filePath}`);
+					} else {
+						checked.push(filePath);
+					}
+				}
 			}
 		}
 		// PiDeck-Q-Change-Pi-Prompt 的运行时文件必须完整落进产物；缺一个 = 启用即崩。

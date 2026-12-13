@@ -4,6 +4,45 @@
 #include <QTimer>
 #include <QUuid>
 
+namespace {
+
+/**
+ * Extract a compact diagnostic summary from bounded stderr without discarding the
+ * error headline at the top of a long Node/Bun stack trace.
+ */
+QString summarizeStderr(const QString &tail)
+{
+    const QString trimmed = tail.trimmed();
+    if (trimmed.isEmpty()) return QString();
+    constexpr int kMaxSummaryChars = 512;
+    if (trimmed.size() <= kMaxSummaryChars) return trimmed;
+    const QStringList lines = trimmed.split(QLatin1Char('\n'));
+    int headline = -1;
+    for (int i = lines.size() - 1; i >= 0; --i) {
+        const QString line = lines.at(i).trimmed();
+        if (line.startsWith(QLatin1String("Error:"), Qt::CaseInsensitive)
+            || line.startsWith(QLatin1String("TypeError:"), Qt::CaseInsensitive)
+            || line.startsWith(QLatin1String("SyntaxError:"), Qt::CaseInsensitive)
+            || line.startsWith(QLatin1String("ReferenceError:"), Qt::CaseInsensitive)
+            || line.startsWith(QLatin1String("RangeError:"), Qt::CaseInsensitive)
+            || line.contains(QLatin1String("Cannot find module"), Qt::CaseInsensitive)
+            || line.contains(QLatin1String("EPERM:"), Qt::CaseInsensitive)
+            || line.contains(QLatin1String("ENOENT:"), Qt::CaseInsensitive)) {
+            headline = i;
+            break;
+        }
+    }
+    if (headline >= 0) {
+        const QString fromHeadline = lines.mid(headline).join(QLatin1Char('\n')).trimmed();
+        return fromHeadline.size() <= kMaxSummaryChars
+            ? fromHeadline
+            : fromHeadline.left(kMaxSummaryChars);
+    }
+    return trimmed.left(kMaxSummaryChars);
+}
+
+} // namespace
+
 PiEventClient::PiEventClient() = default;
 
 PiEventClient::~PiEventClient()
@@ -17,6 +56,7 @@ bool PiEventClient::start(const QString &program, const QStringList &arguments, 
     if (m_process.state() != QProcess::NotRunning) close(QStringLiteral("PiEventClient restarted"));
     m_buffer.clear();
     m_stderrTail.clear();
+    m_abnormalExit = false;
     m_process.setProgram(program);
     m_process.setArguments(arguments);
 #ifdef Q_OS_WIN
@@ -31,20 +71,19 @@ bool PiEventClient::start(const QString &program, const QStringList &arguments, 
     // stderr must be drained: a full pipe would block pi mid-write.
     m_process.setProcessChannelMode(QProcess::SeparateChannels);
     QObject::connect(&m_process, &QProcess::readyReadStandardOutput, &m_process, [this] { consumeStdout(); });
-    QObject::connect(&m_process, &QProcess::readyReadStandardError, &m_process, [this] {
-        const QByteArray chunk = m_process.readAllStandardError();
-        const QString text = QString::fromUtf8(chunk);
-        m_stderrTail += text;
-        if (m_stderrTail.size() > 4'096) m_stderrTail = m_stderrTail.right(4'096);
-        if (m_stderrHandler && !text.isEmpty()) {
-            const StderrHandler handler = m_stderrHandler;
-            handler(text);
-        }
-    });
+    QObject::connect(&m_process, &QProcess::readyReadStandardError, &m_process, [this] { consumeStderr(); });
     QObject::connect(&m_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), &m_process,
                      [this](int exitCode, QProcess::ExitStatus status) {
                          consumeStdout();
-                         failAllPending(QStringLiteral("pi exited"));
+                         consumeStderr();
+                         // Surface stderr only on abnormal exit so a clean self-restart
+                         // never attaches stale startup warnings to pending RPC failures.
+                         m_abnormalExit = status != QProcess::NormalExit || exitCode != 0;
+                         const QString summary = m_abnormalExit ? summarizeStderr(m_stderrTail) : QString();
+                         const QString reason = summary.isEmpty()
+                             ? QStringLiteral("pi exited")
+                             : QStringLiteral("pi exited: %1").arg(summary);
+                         failAllPending(reason);
                          if (m_exitHandler) {
                              const ExitHandler handler = m_exitHandler;
                              handler(exitCode, status);
@@ -71,7 +110,7 @@ void PiEventClient::request(const QJsonObject &command, int timeoutMs, ResponseH
     m_pending.insert(id, Pending{std::move(done)});
     if (m_process.state() == QProcess::NotRunning) {
         const auto pending = m_pending.take(id);
-        if (pending.done) pending.done(false, QJsonObject{}, QStringLiteral("pi is not running"));
+        if (pending.done) pending.done(false, QJsonObject{}, notRunningReason());
         return;
     }
     // Recorded after the id is attached and only for frames that really go out, matching
@@ -114,6 +153,14 @@ bool PiEventClient::running() const
     return m_process.state() != QProcess::NotRunning;
 }
 
+QString PiEventClient::notRunningReason() const
+{
+    const QString summary = m_abnormalExit ? summarizeStderr(m_stderrTail) : QString();
+    return summary.isEmpty()
+        ? QStringLiteral("pi is not running")
+        : QStringLiteral("pi is not running: %1").arg(summary);
+}
+
 void PiEventClient::requestClose()
 {
     if (m_process.state() == QProcess::NotRunning) return;
@@ -141,6 +188,19 @@ void PiEventClient::consumeStdout()
     if (m_buffer.size() > kMaxLineBytes) {
         m_buffer.clear();
         failAllPending(QStringLiteral("pi produced an oversized protocol line"));
+    }
+}
+
+void PiEventClient::consumeStderr()
+{
+    const QByteArray chunk = m_process.readAllStandardError();
+    if (chunk.isEmpty()) return;
+    const QString text = QString::fromUtf8(chunk);
+    m_stderrTail += text;
+    if (m_stderrTail.size() > 4'096) m_stderrTail = m_stderrTail.right(4'096);
+    if (m_stderrHandler && !text.isEmpty()) {
+        const StderrHandler handler = m_stderrHandler;
+        handler(text);
     }
 }
 

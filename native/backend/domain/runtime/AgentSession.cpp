@@ -252,7 +252,10 @@ void AgentSession::request(const QString &type, const QJsonObject &fields, int t
 void AgentSession::request(const QJsonObject &command, int timeoutMs, ResponseHandler done)
 {
     if (!m_client || !m_client->running()) {
-        if (done) done(false, QJsonObject{}, QStringLiteral("pi is not running"));
+        if (done) {
+            done(false, QJsonObject{},
+                 m_client ? m_client->notRunningReason() : QStringLiteral("pi is not running"));
+        }
         return;
     }
     m_client->request(command, timeoutMs, std::move(done));

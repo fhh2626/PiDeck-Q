@@ -105,6 +105,11 @@ async function makeFixture() {
 	await put(join(stage, "resources", "extensions", "node_modules", "undici", "package.json"), '{"name":"undici"}\n', FRESH_TIME);
 	await put(join(stage, "resources", "extensions", "node_modules", "acorn", "package.json"), '{"name":"acorn"}\n', FRESH_TIME);
 	await put(join(stage, "resources", "extensions", "node_modules", "acorn", "dist", "acorn.js"), "module.exports={};\n", FRESH_TIME);
+	await put(join(stage, "resources", "extensions", "node_modules", "yaml", "package.json"), '{"name":"yaml"}\n', FRESH_TIME);
+	await put(join(stage, "resources", "extensions", "node_modules", "yaml", "dist", "index.js"), "module.exports={};\n", FRESH_TIME);
+	await put(join(stage, "resources", "extensions", "node_modules", "jiti", "package.json"), '{"name":"jiti"}\n', FRESH_TIME);
+	await put(join(stage, "resources", "extensions", "node_modules", "jiti", "lib", "jiti.mjs"), "export {};\n", FRESH_TIME);
+	await put(join(stage, "resources", "extensions", "node_modules", "jiti", "dist", "jiti.cjs"), "module.exports={};\n", FRESH_TIME);
 
 	return {
 		root,

@@ -17,6 +17,17 @@ async function fixture(t) {
     "acorn/package.json": '{"main":"dist/acorn.js"}',
     "acorn/dist/acorn.js": "module.exports = {};",
     "acorn/dist/acorn.d.ts": "export {};",
+    "yaml/package.json": '{"main":"./dist/index.js"}',
+    "yaml/util.js": "module.exports = {};",
+    "yaml/dist/index.js": "module.exports = {};",
+    "yaml/dist/index.d.ts": "export {};",
+    "yaml/browser/package.json": '{"type":"module"}',
+    "yaml/browser/index.js": "export {};",
+    "jiti/package.json": '{"main":"./lib/jiti.cjs"}',
+    "jiti/lib/jiti.mjs": "export function createJiti() {}",
+    "jiti/lib/jiti.cjs": "module.exports = {};",
+    "jiti/lib/jiti.d.mts": "export {};",
+    "jiti/dist/jiti.cjs": "module.exports = {};",
   };
   for (const [name, content] of Object.entries(files)) {
     const path = join(root, "node_modules", name);
@@ -31,11 +42,23 @@ test("extension staging ships only runnable external libraries without business 
   const deps = join(stage, "resources", "extensions", "node_modules");
   await mkdir(join(deps, "undici"), { recursive: true });
   await writeFile(join(deps, "undici", "stale.js"), "old");
+  await mkdir(join(deps, "stray-local-pkg"), { recursive: true });
+  await writeFile(join(deps, "stray-local-pkg", "index.js"), "old");
   const result = await stageExtensionDependencies({ projectRoot: root, stageRoot: stage });
-  assert.deepEqual(result.counts, { extensionUndici: 3, extensionAcorn: 2 });
-  assert.deepEqual((await readdir(deps)).sort(), ["acorn", "undici"]);
+  assert.deepEqual(result.counts, { extensionUndici: 3, extensionAcorn: 2, extensionYaml: 5, extensionJiti: 4 });
+  assert.deepEqual((await readdir(deps)).sort(), ["acorn", "jiti", "undici", "yaml"]);
   assert.equal(await readFile(join(deps, "acorn", "dist", "acorn.js"), "utf8"), "module.exports = {};");
-  for (const path of ["undici/stale.js", "undici/lib/client.test.js", "undici/lib/client.js.map", "acorn/dist/acorn.d.ts"]) {
+  assert.equal(await readFile(join(deps, "yaml", "dist", "index.js"), "utf8"), "module.exports = {};");
+  assert.equal(await readFile(join(deps, "jiti", "lib", "jiti.mjs"), "utf8"), "export function createJiti() {}");
+  for (const path of [
+    "undici/stale.js",
+    "stray-local-pkg/index.js",
+    "undici/lib/client.test.js",
+    "undici/lib/client.js.map",
+    "acorn/dist/acorn.d.ts",
+    "yaml/dist/index.d.ts",
+    "jiti/lib/jiti.d.mts",
+  ]) {
     await assert.rejects(access(join(deps, path)), { code: "ENOENT" });
   }
   for (const path of ["app/node_modules", "app/native-node", "node"]) {
