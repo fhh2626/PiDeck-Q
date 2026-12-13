@@ -175,7 +175,8 @@ export function createHostFixture({ fakePi, prefix = "pideck-native2-package-", 
 			// the fixture must not depend on the real `pi` being installed on this machine.
 			piEnvironmentChecked: true,
 			piInstall: { command: piExecutable, version: "0.79.0", runtimeKind: "typescript" },
-			customPiPath: "",
+			// A silent startup re-check must resolve the same fixture on a clean runner.
+			customPiPath: piExecutable,
 			enableNotifications: false,
 			useNativeTitleBar,
 			closeToTray: false,
@@ -255,6 +256,8 @@ export function launchHost({ stage, fixture, isolatedPath = true, extraEnv = {} 
 			...process.env,
 			PIDECK_USER_DATA: fixture.userData,
 			PIDECK_HOME: fixture.piHome,
+			PIDECK_HOST_HOME: fixture.piHome,
+			PI_CODING_AGENT_DIR: join(fixture.piHome, ".pi", "agent"),
 			PIDECK_REGISTER_DESKTOP_INTEGRATION: "0",
 			FAKE_PI_LOG: fixture.piTrafficLog,
 			WEBVIEW2_USER_DATA_FOLDER: fixture.webview2,

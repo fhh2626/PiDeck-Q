@@ -62,10 +62,35 @@ async function withHost(t, { isolatedPath = true, useNativeTitleBar } = {}) {
 
 /** Create the fixture project's agent through the real sidebar. */
 async function openAgent(cdp) {
-	assert.ok((await cdp.clickByText("fixture-project")) || (await cdp.clickByText("project")), "project row missing");
-	await waitFor(cdp, `Boolean([...document.querySelectorAll("button")].find((button) => !button.disabled && (button.getAttribute("aria-label") === "New Agent" || button.textContent.trim() === "New Agent")))`, { label: "New Agent control readiness" });
-	assert.ok((await cdp.clickByLabel("New Agent")) || (await cdp.clickByText("New Agent")), "New Agent control missing");
-	await waitFor(cdp, "Boolean(document.querySelector(\"[contenteditable='true']\"))", { label: "composer" });
+	// Selecting the project also toggles its tree and clears the session. Only
+	// use the active row's own button after React has committed the selection.
+	const project = `[...document.querySelectorAll('.project-group button')].find(button =>
+		['project', 'fixture-project'].includes(button.textContent.trim()))`;
+	assert.ok(await cdp.evaluate(`(() => {
+		const button = ${project};
+		if (!button) return false;
+		if (!button.closest('[data-active=true]')) button.click();
+		return true;
+	})()`), "project row missing");
+	const action = `(${project})?.closest('[data-active=true]')?.querySelector('button[aria-label="New Agent"]:enabled')`;
+	await waitFor(cdp, `Boolean(${action})`, { label: "New Agent control readiness" });
+	await waitForText(cdp, "Loading history sessions", { absent: true });
+	assert.ok(await cdp.evaluate(`(() => {
+		const button = ${action};
+		if (!button) return false;
+		button.click();
+		return true;
+	})()`), "New Agent control missing");
+	try {
+		await waitFor(cdp, "Boolean(document.querySelector(\"[contenteditable='true']\"))", { label: "composer" });
+	} catch (error) {
+		const state = await cdp.evaluate(`({ active: Boolean(${action}),
+			dialog: Boolean(document.querySelector('[role=dialog]')),
+			editor: Boolean(document.querySelector('.ProseMirror')) })`).catch(() => null);
+		const catalog = await pageRpc(cdp, "sessions:catalog-list", ["fixture-project", { scan: false }]).catch(() => null);
+		const rows = catalog?.payload?.result;
+		throw new Error(`Composer unavailable: ${JSON.stringify({ state, sessions: Array.isArray(rows) ? rows.length : null })}`, { cause: error });
+	}
 }
 
 /** Answer the pending ask card through the real card controls, exactly like a user would. */
