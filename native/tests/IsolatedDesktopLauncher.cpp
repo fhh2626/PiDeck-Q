@@ -75,7 +75,7 @@ bool isStandardUser(HANDLE process)
 /** Hosted Windows runners are elevated. WebView2 ignores browser argument overrides
  * at high integrity. Keep the same profile and logon, but remove admin rights and
  * privileges for the isolated test only. No linked UAC token or Explorer required. */
-bool makeStandardToken(Token &child, const char *&operation)
+bool makeStandardToken(Token &child, PSECURITY_DESCRIPTOR descriptor, const char *&operation)
 {
     Token caller;
     operation = "open launcher token";
@@ -89,6 +89,20 @@ bool makeStandardToken(Token &child, const char *&operation)
     SID_AND_ATTRIBUTES deny{administrators, 0};
     if (!CreateRestrictedToken(caller.value, DISABLE_MAX_PRIVILEGE, 1, &deny, 0, nullptr,
                                0, nullptr, &child.value)) return false;
+    // A non-split administrator token can default to Administrators as owner
+    // and grant only that group and SYSTEM access to new kernel objects. The
+    // reduced child must be able to open its own objects during DLL startup.
+    operation = "set standard user object owner";
+    alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    if (!GetTokenInformation(caller.value, TokenUser, user, sizeof(user), &size)) return false;
+    TOKEN_OWNER owner{reinterpret_cast<TOKEN_USER *>(user)->User.Sid};
+    if (!SetTokenInformation(child.value, TokenOwner, &owner, sizeof(owner))) return false;
+    operation = "set standard user default ACL";
+    TOKEN_DEFAULT_DACL acl{};
+    BOOL present = FALSE, defaulted = FALSE;
+    if (!GetSecurityDescriptorDacl(descriptor, &present, &acl.DefaultDacl, &defaulted)
+        || !present || !acl.DefaultDacl
+        || !SetTokenInformation(child.value, TokenDefaultDacl, &acl, sizeof(acl))) return false;
     operation = "set test token integrity";
     BYTE medium[SECURITY_MAX_SID_SIZE];
     size = sizeof(medium);
@@ -280,8 +294,8 @@ int wmain(int argc, wchar_t **argv)
     if (standardUser) {
         Token token;
         const char *operation = nullptr;
-        if (!makeStandardToken(token, operation)) return fail(operation);
-        if (!CreateProcessAsUserW(token.value, program.c_str(), writable.data(), nullptr, nullptr,
+        if (!makeStandardToken(token, attributes->lpSecurityDescriptor, operation)) return fail(operation);
+        if (!CreateProcessAsUserW(token.value, program.c_str(), writable.data(), attributes, attributes,
                                   TRUE, flags, nullptr, nullptr, &startup, &child))
             return fail("CreateProcessAsUser");
     } else if (!CreateProcessW(program.c_str(), writable.data(), nullptr, nullptr, TRUE,
@@ -304,6 +318,8 @@ int wmain(int argc, wchar_t **argv)
     DWORD exitCode = 125;
     if (waited == WAIT_OBJECT_0) GetExitCodeProcess(child.hProcess, &exitCode);
     else std::fputs("isolated-desktop: target exceeded its unattended execution deadline\n", stderr);
+    if (selfTest && exitCode != 0)
+        std::fprintf(stderr, "isolated-desktop: self-test exit=0x%08lX\n", exitCode);
     CloseHandle(child.hProcess);
     // Stop orphaned descendants before the station/desktop are released. This has no
     // effect on the target's exit status and never touches another application tree.

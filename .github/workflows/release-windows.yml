@@ -94,6 +94,10 @@ jobs:
         shell: pwsh
         timeout-minutes: 5
         run: ./scripts/ensure-webview2.ps1 -InstallIfMissing
+      - name: Check private desktop access for the non-admin WebView2 host
+        shell: cmd
+        timeout-minutes: 3
+        run: .\scripts\check-isolated-desktop.cmd
       - run: npm ci
       - run: npm test
       - name: Build and verify the Windows x64 package
