@@ -12,6 +12,20 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QStringList>
+#include <QVector>
+
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include <optional>
+#include <string>
 
 namespace editordetect {
 namespace {
@@ -129,20 +143,6 @@ QString findOnPath(const QString &command)
     return QString();
 }
 
-QString parseRegValue(const QString &block, const QString &name)
-{
-    const QStringList lines = block.split(QLatin1Char('\n'));
-    for (const QString &line : lines) {
-        const QString trimmed = line.trimmed();
-        if (!trimmed.startsWith(name, Qt::CaseInsensitive)) continue;
-        const QStringList parts = trimmed.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
-        if (parts.size() < 3) continue;
-        if (!parts.at(1).startsWith(QStringLiteral("REG_"), Qt::CaseInsensitive)) continue;
-        return parts.mid(2).join(QLatin1Char(' ')).trimmed();
-    }
-    return QString();
-}
-
 QString normalizeDisplayIcon(const QString &value)
 {
     QString trimmed = value.trimmed();
@@ -168,52 +168,143 @@ bool isLaunchableRegistryPath(const QString &path, const QStringList &executable
     return false;
 }
 
-QString findInWindowsRegistry(const Candidate &candidate)
+struct WindowsUninstallEntry {
+    QString displayNameLower;
+    QString displayIcon;
+    QString installLocation;
+};
+
+#ifdef Q_OS_WIN
+struct RegKeyGuard {
+    HKEY handle = nullptr;
+    ~RegKeyGuard()
+    {
+        if (handle) RegCloseKey(handle);
+    }
+};
+
+QString readRegistryString(HKEY key, const wchar_t *valueName)
+{
+    DWORD type = 0;
+    DWORD byteCount = 0;
+    if (RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &byteCount) != ERROR_SUCCESS) {
+        return QString();
+    }
+    if ((type != REG_SZ && type != REG_EXPAND_SZ) || byteCount == 0 || byteCount > 32'768) {
+        return QString();
+    }
+    std::wstring buffer(byteCount / sizeof(wchar_t) + 1, L'\0');
+    if (RegQueryValueExW(key, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buffer.data()), &byteCount)
+        != ERROR_SUCCESS) {
+        return QString();
+    }
+    const size_t nul = buffer.find(L'\0');
+    if (nul != std::wstring::npos) buffer.resize(nul);
+    if (type == REG_EXPAND_SZ && !buffer.empty()) {
+        const DWORD expandedSize = ExpandEnvironmentStringsW(buffer.c_str(), nullptr, 0);
+        if (expandedSize > 0 && expandedSize <= 16'384) {
+            std::wstring expanded(expandedSize, L'\0');
+            if (ExpandEnvironmentStringsW(buffer.c_str(), expanded.data(), expandedSize) > 0) {
+                const size_t expandedNul = expanded.find(L'\0');
+                if (expandedNul != std::wstring::npos) expanded.resize(expandedNul);
+                buffer = std::move(expanded);
+            }
+        }
+    }
+    return QString::fromStdWString(buffer).trimmed();
+}
+
+/**
+ * Enumerate Windows Uninstall entries once in-process via Win32 Registry APIs.
+ *
+ * Previously each missing editor spawned 3 `reg.exe query /s` processes (up to 24 full
+ * recursive registry dumps in a row), which took tens of seconds under CI/Windows load.
+ */
+QVector<WindowsUninstallEntry> loadWindowsUninstallEntries()
+{
+    QVector<WindowsUninstallEntry> entries;
+    struct Root {
+        HKEY hive;
+        const wchar_t *subKey;
+        REGSAM access;
+    };
+    const Root roots[] = {
+        {HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", KEY_READ},
+        {HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+         KEY_READ | KEY_WOW64_64KEY},
+        {HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+         KEY_READ | KEY_WOW64_32KEY},
+    };
+    for (const Root &root : roots) {
+        RegKeyGuard rootKey;
+        if (RegOpenKeyExW(root.hive, root.subKey, 0, root.access, &rootKey.handle) != ERROR_SUCCESS) {
+            continue;
+        }
+        DWORD subKeyCount = 0;
+        DWORD maxSubKeyLen = 0;
+        if (RegQueryInfoKeyW(rootKey.handle, nullptr, nullptr, nullptr, &subKeyCount, &maxSubKeyLen, nullptr,
+                             nullptr, nullptr, nullptr, nullptr, nullptr)
+            != ERROR_SUCCESS) {
+            continue;
+        }
+        entries.reserve(entries.size() + int(subKeyCount));
+        std::wstring nameBuffer(maxSubKeyLen + 2, L'\0');
+        for (DWORD index = 0; index < subKeyCount; ++index) {
+            DWORD nameLen = DWORD(nameBuffer.size());
+            const LONG status = RegEnumKeyExW(rootKey.handle, index, nameBuffer.data(), &nameLen, nullptr,
+                                              nullptr, nullptr, nullptr);
+            if (status == ERROR_NO_MORE_ITEMS) break;
+            if (status != ERROR_SUCCESS) continue;
+            nameBuffer[nameLen] = L'\0';
+            RegKeyGuard appKey;
+            if (RegOpenKeyExW(rootKey.handle, nameBuffer.c_str(), 0, root.access, &appKey.handle)
+                != ERROR_SUCCESS) {
+                continue;
+            }
+            const QString displayName = readRegistryString(appKey.handle, L"DisplayName");
+            if (displayName.isEmpty()) continue;
+            entries.append(WindowsUninstallEntry{
+                displayName.toLower(),
+                readRegistryString(appKey.handle, L"DisplayIcon"),
+                readRegistryString(appKey.handle, L"InstallLocation"),
+            });
+        }
+    }
+    return entries;
+}
+#endif
+
+QString findInWindowsRegistry(const Candidate &candidate,
+                              std::optional<QVector<WindowsUninstallEntry>> *cache)
 {
 #ifdef Q_OS_WIN
     if (candidate.registryNames.isEmpty() || candidate.executableNames.isEmpty()) return QString();
-    const QStringList roots{
-        QStringLiteral("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
-        QStringLiteral("HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
-        QStringLiteral("HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
-    };
-    for (const QString &root : roots) {
-        QProcess process;
-        process.start(QStringLiteral("reg"), {QStringLiteral("query"), root, QStringLiteral("/s")});
-        if (!process.waitForFinished(10'000)) {
-            process.kill();
-            continue;
+    if (!cache->has_value()) *cache = loadWindowsUninstallEntries();
+    for (const WindowsUninstallEntry &entry : **cache) {
+        bool matches = false;
+        for (const QString &name : candidate.registryNames) {
+            if (entry.displayNameLower.contains(name)) {
+                matches = true;
+                break;
+            }
         }
-        const QString output = QString::fromLocal8Bit(process.readAllStandardOutput());
-        const QStringList blocks = output.split(QRegularExpression(QStringLiteral("\\r?\\n(?=HKEY_)")));
-        for (const QString &block : blocks) {
-            const QString displayName = parseRegValue(block, QStringLiteral("DisplayName")).toLower();
-            if (displayName.isEmpty()) continue;
-            bool matches = false;
-            for (const QString &name : candidate.registryNames) {
-                if (displayName.contains(name)) {
-                    matches = true;
-                    break;
-                }
-            }
-            if (!matches) continue;
-            const QString icon = normalizeDisplayIcon(parseRegValue(block, QStringLiteral("DisplayIcon")));
-            if (!icon.isEmpty() && isLaunchableRegistryPath(icon, candidate.executableNames)
-                && QFileInfo::exists(icon)) {
-                return icon;
-            }
-            const QString location = parseRegValue(block, QStringLiteral("InstallLocation"));
-            if (location.isEmpty()) continue;
-            for (const QString &executableName : candidate.executableNames) {
-                const QString direct = QDir(location).filePath(executableName);
-                if (QFileInfo::exists(direct)) return direct;
-                const QString inBin = QDir(location).filePath(QStringLiteral("bin/") + executableName);
-                if (QFileInfo::exists(inBin)) return inBin;
-            }
+        if (!matches) continue;
+        const QString icon = normalizeDisplayIcon(entry.displayIcon);
+        if (!icon.isEmpty() && isLaunchableRegistryPath(icon, candidate.executableNames)
+            && QFileInfo::exists(icon)) {
+            return icon;
+        }
+        if (entry.installLocation.isEmpty()) continue;
+        for (const QString &executableName : candidate.executableNames) {
+            const QString direct = QDir(entry.installLocation).filePath(executableName);
+            if (QFileInfo::exists(direct)) return direct;
+            const QString inBin = QDir(entry.installLocation).filePath(QStringLiteral("bin/") + executableName);
+            if (QFileInfo::exists(inBin)) return inBin;
         }
     }
 #else
     Q_UNUSED(candidate);
+    Q_UNUSED(cache);
 #endif
     return QString();
 }
@@ -231,6 +322,7 @@ QJsonArray detectEditors()
 {
     QJsonArray editors;
     QStringList seen;
+    std::optional<QVector<WindowsUninstallEntry>> registryCache;
     for (const Candidate &candidate : candidates()) {
         QString command;
         QString detectedFrom = QStringLiteral("path");
@@ -247,7 +339,7 @@ QJsonArray detectEditors()
             }
         }
         if (command.isEmpty()) {
-            command = findInWindowsRegistry(candidate);
+            command = findInWindowsRegistry(candidate, &registryCache);
             if (!command.isEmpty()) detectedFrom = QStringLiteral("common-path");
         }
         if (command.isEmpty() || seen.contains(candidate.id)) continue;

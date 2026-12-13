@@ -105,7 +105,8 @@ async function openAgent(cdp) {
 	} catch (error) {
 		const state = await cdp.evaluate(`({ active: Boolean(${action}),
 			dialog: Boolean(document.querySelector('[role=dialog]')),
-			editor: Boolean(document.querySelector('.ProseMirror')) })`).catch(() => null);
+			editor: Boolean(document.querySelector('.ProseMirror')),
+			toasts: [...document.querySelectorAll('[data-sonner-toast],[role=status],[role=alert]')].map((node) => node.textContent?.trim()).filter(Boolean) })`).catch(() => null);
 		const catalog = await pageRpc(cdp, "sessions:catalog-list", ["fixture-project", { scan: false }]).catch(() => null);
 		const rows = catalog?.payload?.result;
 		throw new Error(`Composer unavailable: ${JSON.stringify({ state, sessions: Array.isArray(rows) ? rows.length : null })}`, { cause: error });

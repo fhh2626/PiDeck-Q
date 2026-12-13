@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -198,6 +199,27 @@ if (!executable) {
 			updatedAt: 1,
 		});
 		assert.deepEqual(readSettings(session.fixture).externalEditors, settings.externalEditors);
+	});
+
+	test("editors:redetect runs off the main thread without stalling concurrent RPCs", async (t) => {
+		const projectRoot = mkdtempSync(join(tmpdir(), "pideck-editor-concurrency-"));
+		t.after(() => rmSync(projectRoot, { recursive: true, force: true }));
+		const session = await startBackendSession(t, {
+			projects: [{ id: "editor-concurrency", path: projectRoot }],
+		});
+		const startedAt = Date.now();
+		const [redetect, draft, settings] = await Promise.all([
+			session.invoke("editors:redetect"),
+			session.invoke("sessions:catalog-create-draft", [{ projectId: "editor-concurrency", title: "concurrent" }]),
+			session.invoke("settings:get"),
+		]);
+		const elapsedMs = Date.now() - startedAt;
+		assert.equal(redetect.payload.ok, true, JSON.stringify(redetect.payload));
+		assert.equal(draft.payload.ok, true, JSON.stringify(draft.payload));
+		assert.equal(draft.payload.result?.projectId, "editor-concurrency");
+		assert.equal(settings.payload.ok, true, JSON.stringify(settings.payload));
+		// In-process registry enumeration avoids 24 reg.exe spawns and must finish well within a few seconds.
+		assert.ok(elapsedMs < 15_000, `editors:redetect + concurrent RPCs took ${elapsedMs}ms`);
 	});
 
 	test("editors:choose-executable returns the picked path or null", async (t) => {

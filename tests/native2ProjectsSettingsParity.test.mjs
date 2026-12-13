@@ -463,7 +463,12 @@ if (executable) {
 				language: "en-US",
 				contentMaxWidth: 1400,
 				fontFamilyMono: "commit-mono",
-				externalEditors: { vscode: { enabled: false } },
+				externalEditors: {
+					// Seed one editor command so first-launch host discovery skips this
+					// profile and cannot race with the settings:get assertions below
+					// (same production guard used by backendFixtureSettings).
+					vscode: { enabled: false, command: "fixture-editor" },
+				},
 				builtInExtensionDefaultsVersion: 1,
 				sessionTabOpenMode: "permanent",
 			};
