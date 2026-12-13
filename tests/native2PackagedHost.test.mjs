@@ -75,12 +75,31 @@ async function openAgent(cdp) {
 	const action = `(${project})?.closest('[data-active=true]')?.querySelector('button[aria-label="New Agent"]:enabled')`;
 	await waitFor(cdp, `Boolean(${action})`, { label: "New Agent control readiness" });
 	await waitForText(cdp, "Loading history sessions", { absent: true });
-	assert.ok(await cdp.evaluate(`(() => {
+	// A DOM click succeeds even when the row is still being laid out. Wait for
+	// a real hit target, then dispatch one gesture, never a second draft request.
+	const point = `(() => {
 		const button = ${action};
-		if (!button) return false;
-		button.click();
-		return true;
-	})()`), "New Agent control missing");
+		if (!button) return null;
+		const box = button.getBoundingClientRect();
+		const x = Math.floor(box.left + box.width / 2), y = Math.floor(box.top + box.height / 2);
+		return button.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+	})()`;
+	await waitFor(cdp, `Boolean(${point})`, { label: "New Agent hit target" });
+	const center = await cdp.evaluate(point);
+	assert.ok(center, "New Agent control missing");
+	await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...center });
+	const target = await cdp.evaluate(`(() => {
+		const button = ${action};
+		const hit = ${point};
+		if (!hit) return null;
+		button.addEventListener('click', event => { button.dataset.testTrusted = String(event.isTrusted); }, { once: true });
+		return hit;
+	})()`);
+	assert.ok(target, "New Agent moved out of view");
+	for (const type of ["mousePressed", "mouseReleased"]) {
+		await cdp.send("Input.dispatchMouseEvent", { type, ...target, button: "left", clickCount: 1 });
+	}
+	assert.equal(await cdp.evaluate(`(${action})?.dataset.testTrusted`), "true", "New Agent must receive real browser input");
 	try {
 		await waitFor(cdp, "Boolean(document.querySelector(\"[contenteditable='true']\"))", { label: "composer" });
 	} catch (error) {
@@ -91,6 +110,9 @@ async function openAgent(cdp) {
 		const rows = catalog?.payload?.result;
 		throw new Error(`Composer unavailable: ${JSON.stringify({ state, sessions: Array.isArray(rows) ? rows.length : null })}`, { cause: error });
 	}
+	const catalog = await pageRpc(cdp, "sessions:catalog-list", ["fixture-project", { scan: false }]);
+	assert.equal(catalog.payload.ok, true);
+	assert.equal(catalog.payload.result.length, 1, "one click must create exactly one draft");
 }
 
 /** Answer the pending ask card through the real card controls, exactly like a user would. */
