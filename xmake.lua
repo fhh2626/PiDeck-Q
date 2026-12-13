@@ -348,7 +348,7 @@ target("PiDeck-IsolatedDesktop")
         -- The launcher must run even with the packaged test's minimal PATH.
         set_runtimes("MT")
         add_cxxflags("/utf-8", "/Zc:__cplusplus", {force = true})
-        add_syslinks("user32")
+        add_syslinks("user32", "advapi32")
     end
 
 -- File mapping and containment use production helpers without a WSL distribution.

@@ -261,6 +261,18 @@ test("ordinary CDP text assertions still fail when the document body is missing"
 });
 
 const launcher = nativeBuildPaths("PiDeck-IsolatedDesktop").map((path) => resolve(path)).find(existsSync);
+test("the packaged CI launcher runs a private desktop with medium integrity and no administrator rights", {
+  skip: process.platform !== "win32" || (!launcher && process.env.PIDECK_REQUIRE_BACKEND_TESTS !== "1"),
+}, () => {
+  assert.ok(launcher, "Build PiDeck-IsolatedDesktop before required native tests");
+  const result = spawnSync(launcher, ["--standard-user", "--self-test"], {
+    encoding: "utf8", windowsHide: true, timeout: ISOLATION_SELF_TEST_TIMEOUT_MS,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /private HWND and clipboard verified/);
+  assert.match(result.stdout, /medium integrity and non-admin verified/);
+});
+
 test("native isolation runs real HWND and clipboard checks away from the interactive station", {
   skip: process.platform !== "win32" || (!launcher && process.env.PIDECK_REQUIRE_BACKEND_TESTS !== "1"),
 }, () => {

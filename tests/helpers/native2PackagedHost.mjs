@@ -271,7 +271,10 @@ export function launchHost({ stage, fixture, isolatedPath = true, extraEnv = {} 
 	// Re-applied through the helper so an override cannot reintroduce a second, case-variant
 	// search-path entry next to the isolated one.
 	const isolated = isolatedDesktopCommand(host);
-	const child = spawn(isolated.command, isolated.args, {
+	// Hosted Windows runners are admins. WebView2 needs a non-elevated host to
+	// honor the private profile's browser arguments, including dynamic CDP.
+	const args = process.env.GITHUB_ACTIONS === "true" ? ["--standard-user", ...isolated.args] : isolated.args;
+	const child = spawn(isolated.command, args, {
 		windowsHide: true,
 		cwd: fixture.project,
 		env: childPathEnvironment({ ...environment, ...extraEnv }, environmentPath(extraEnv, hostPath)),

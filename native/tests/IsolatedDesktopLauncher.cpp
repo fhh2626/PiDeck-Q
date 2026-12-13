@@ -42,9 +42,67 @@ int fail(const char *operation)
     return 125;
 }
 
-/** Child probe proves that real windows and clipboard work outside WinSta0. */
-int probe()
+/** Own the caller and reduced tokens only while creating the test process. */
+struct Token {
+    HANDLE value = nullptr;
+    ~Token() { if (value) CloseHandle(value); }
+};
+
+/** Verify the actual process, not the intended launch flags. */
+bool isStandardUser(HANDLE process)
 {
+    Token token;
+    if (!OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &token.value)) return false;
+    alignas(TOKEN_MANDATORY_LABEL) BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+    DWORD size = 0;
+    if (!GetTokenInformation(token.value, TokenIntegrityLevel, buffer, sizeof(buffer), &size)) return false;
+    const PSID label = reinterpret_cast<TOKEN_MANDATORY_LABEL *>(buffer)->Label.Sid;
+    Token membership;
+    BYTE administrators[SECURITY_MAX_SID_SIZE];
+    size = sizeof(administrators);
+    BOOL admin = TRUE;
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, administrators, &size)
+        || !DuplicateToken(token.value, SecurityIdentification, &membership.value)
+        || !CheckTokenMembership(membership.value, administrators, &admin)) return false;
+    if (admin || !IsWellKnownSid(label, WinMediumLabelSid)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    return true;
+}
+
+/** Hosted Windows runners are elevated. WebView2 ignores browser argument overrides
+ * at high integrity. Keep the same profile and logon, but remove admin rights and
+ * privileges for the isolated test only. No linked UAC token or Explorer required. */
+bool makeStandardToken(Token &child, const char *&operation)
+{
+    Token caller;
+    operation = "open launcher token";
+    // CreateRestrictedToken preserves the handle rights of the source token.
+    const DWORD access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY;
+    if (!OpenProcessToken(GetCurrentProcess(), access, &caller.value)) return false;
+    operation = "restrict test token";
+    BYTE administrators[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(administrators);
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, administrators, &size)) return false;
+    SID_AND_ATTRIBUTES deny{administrators, 0};
+    if (!CreateRestrictedToken(caller.value, DISABLE_MAX_PRIVILEGE, 1, &deny, 0, nullptr,
+                               0, nullptr, &child.value)) return false;
+    operation = "set test token integrity";
+    BYTE medium[SECURITY_MAX_SID_SIZE];
+    size = sizeof(medium);
+    if (!CreateWellKnownSid(WinMediumLabelSid, nullptr, medium, &size)) return false;
+    TOKEN_MANDATORY_LABEL label{{medium, SE_GROUP_INTEGRITY}};
+    return SetTokenInformation(child.value, TokenIntegrityLevel, &label, sizeof(label) + size);
+}
+
+/** Child probe proves that real windows and clipboard work outside WinSta0. */
+int probe(bool standardUser)
+{
+    if (standardUser) {
+        if (!isStandardUser(GetCurrentProcess())) return fail("probe token");
+        std::puts("medium integrity and non-admin verified");
+    }
     USEROBJECTFLAGS flags{};
     DWORD needed = 0;
     if (!GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &flags, sizeof(flags), &needed)
@@ -98,14 +156,17 @@ int wmain(int argc, wchar_t **argv)
     // not block unattended runs on a Windows system-error dialog.
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-    if (argc == 2 && std::wstring(argv[1]) == L"--probe") return probe();
+    if (argc == 2 && std::wstring(argv[1]) == L"--probe") return probe(false);
+    if (argc == 2 && std::wstring(argv[1]) == L"--probe-standard") return probe(true);
     if (argc == 2 && std::wstring(argv[1]) == L"--policy") {
         std::printf("{\"targetMs\":%lu,\"cleanupMs\":%lu,\"queueMs\":%lu}\n", kTargetTimeoutMs, kCleanupTimeoutMs, kQueueTimeoutMs);
         return 0;
     }
-    const bool selfTest = argc == 2 && std::wstring(argv[1]) == L"--self-test";
-    if (!selfTest && argc < 2) {
-        std::fputs("usage: PiDeck-IsolatedDesktop <executable> [arguments...]\n", stderr);
+    const bool standardUser = argc > 1 && std::wstring(argv[1]) == L"--standard-user";
+    const int target = standardUser ? 2 : 1;
+    const bool selfTest = argc == target + 1 && std::wstring(argv[target]) == L"--self-test";
+    if (argc <= target) {
+        std::fputs("usage: PiDeck-IsolatedDesktop [--standard-user] <executable> [arguments...]\n", stderr);
         return 125;
     }
     const HWINSTA originalStation = GetProcessWindowStation();
@@ -154,10 +215,10 @@ int wmain(int argc, wchar_t **argv)
 
     wchar_t ownPath[32768]{};
     if (selfTest && !GetModuleFileNameW(nullptr, ownPath, DWORD(std::size(ownPath)))) return fail("launcher path");
-    const std::wstring program = selfTest ? ownPath : argv[1];
+    const std::wstring program = selfTest ? ownPath : argv[target];
     std::wstring command = quote(program);
-    if (selfTest) command += L" --probe";
-    else for (int index = 2; index < argc; ++index) command += L" " + quote(argv[index]);
+    if (selfTest) command += standardUser ? L" --probe-standard" : L" --probe";
+    else for (int index = target + 1; index < argc; ++index) command += L" " + quote(argv[index]);
     std::vector<wchar_t> writable(command.begin(), command.end());
     writable.push_back(L'\0');
     std::wstring desktopName = stationName + L"\\" + desktopLeaf;
@@ -173,15 +234,26 @@ int wmain(int argc, wchar_t **argv)
     }
     PROCESS_INFORMATION child{};
     // Suspend until job ownership is installed so no renderer/sidecar can escape cleanup.
-    if (!CreateProcessW(program.c_str(), writable.data(), nullptr, nullptr, TRUE,
-                        CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child))
+    const DWORD flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
+    if (standardUser) {
+        Token token;
+        const char *operation = nullptr;
+        if (!makeStandardToken(token, operation)) return fail(operation);
+        if (!CreateProcessAsUserW(token.value, program.c_str(), writable.data(), nullptr, nullptr,
+                                  TRUE, flags, nullptr, nullptr, &startup, &child))
+            return fail("CreateProcessAsUser");
+    } else if (!CreateProcessW(program.c_str(), writable.data(), nullptr, nullptr, TRUE,
+                               flags, nullptr, nullptr, &startup, &child)) {
         return fail("CreateProcess");
-    if (!AssignProcessToJobObject(isolation.job, child.hProcess)) {
+    }
+    // Establish kill-on-close ownership before inspecting the suspended target.
+    const bool assigned = AssignProcessToJobObject(isolation.job, child.hProcess);
+    if (!assigned || (standardUser && !isStandardUser(child.hProcess))) {
         const DWORD error = GetLastError();
         TerminateProcess(child.hProcess, 125);
         CloseHandle(child.hThread); CloseHandle(child.hProcess);
         SetLastError(error);
-        return fail("AssignProcessToJobObject");
+        return fail(assigned ? "verify standard user token" : "AssignProcessToJobObject");
     }
     std::fprintf(stderr, "isolated-desktop: noninteractive station established\n");
     ResumeThread(child.hThread);

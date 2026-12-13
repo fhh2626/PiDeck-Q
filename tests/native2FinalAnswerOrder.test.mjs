@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { backendTestAvailability, SseClient } from "./helpers/native2BackendHarness.mjs";
 import {
@@ -270,7 +271,11 @@ describe("native2 final answer ordering", {
 			projectPath, projectId: "reload-trim",
 			scenario: {
 				responses: {
-					get_messages: { data: { messages: history } },
+					get_messages: [
+						{ data: { messages: history } },
+						{ data: { messages: history } },
+						{ data: { messages: history }, replyGate: "retry-history" },
+					],
 					get_entries: [
 						{ data: { entries: [], leafId: null } },
 						{ data: { entries: [], leafId: null }, eventsBeforeReply: [{ type: "agent_settled" }] },
@@ -285,11 +290,25 @@ describe("native2 final answer ordering", {
 		await sse.connect(); t.after(() => sse.close());
 		await session.prompt(record, "reload", "reload-trim");
 		await waitFor(() => session.fake.commands().filter((event) => event.command === "get_messages").length >= 3);
-		await waitFor(() => channelEvents(sse, record.id, "agents:message").some((payload) =>
-			payload.messages.some((row) => row.text === "turn-54" && row.meta?._piDeckMsgSeq === 54)));
+		// The pre-retry frame already contains turn-54, followed by the live prompt.
+		// Hold the RPC until we observe that state, then require a new projection.
+		const frames = () => channelEvents(sse, record.id, "agents:message");
+		let beforeRetry;
+		try {
+			const pending = await readRows(session, sse, record, target);
+			assert.equal(pending.filter((row) => row.role === "user").at(-1)?.text, "reload");
+			beforeRetry = frames().length;
+		} finally {
+			writeFileSync(`${session.fake.scenarioPath}.retry-history`, "open");
+		}
+		await waitFor(() => frames().slice(beforeRetry).some(({ messages }) => {
+			const last = messages.filter((row) => row.role === "user").at(-1);
+			return last?.text === "turn-54" && last.meta?._piDeckMsgSeq === 54;
+		}));
 		const rows = (await readRows(session, sse, record, target)).filter((row) => row.role === "user");
 		assert.equal(rows.length, 50);
 		assert.equal(rows[0].text, "turn-5");
+		assert.equal(rows.at(-1).text, "turn-54");
 	});
 
 	test("runtime exit fails a manual compaction waiting for an unfinished assistant", { timeout: 10_000 }, async (t) => {
