@@ -76,7 +76,7 @@ test("a complete temporary build fixture passes entry, resource, and freshness c
 		await putChangePromptFiles(repo);
 		const result = await verifyBuildArtifacts({ repoRoot: repo });
 		assert.equal(result.ok, true, result.errors.join("\n"));
-		assert.equal(result.checked.length, 40);
+		assert.equal(result.checked.length, 45);
 	});
 });
 
@@ -121,7 +121,7 @@ test("artifacts older than relevant source inputs are reported as stale", async 
 // 内置扩展默认关闭，所以「缺文件」在源码侧测不出——只有启用后 pi 加载时才发现。
 // 这道门禁在产物上把缺文件/空文件提前到发版前暴露。
 
-async function putChangePromptFiles(repo, { withUndici = true, withAcorn = true, withWebfetch = true } = {}) {
+async function putChangePromptFiles(repo, { withUndici = true, withAcorn = true, withYaml = true, withJiti = true, withWebfetch = true } = {}) {
 	const base = join(repo, "out", "resources", "extensions");
 	for (const file of WEBSEARCH_RUNTIME_FILES) await put(join(base, file), "// websearch");
 	if (withUndici) {
@@ -130,6 +130,15 @@ async function putChangePromptFiles(repo, { withUndici = true, withAcorn = true,
 	if (withAcorn) {
 		await put(join(base, "node_modules", "acorn", "package.json"), "{}");
 		await put(join(base, "node_modules", "acorn", "dist", "acorn.js"), "// acorn");
+	}
+	if (withYaml) {
+		await put(join(base, "node_modules", "yaml", "package.json"), "{}");
+		await put(join(base, "node_modules", "yaml", "dist", "index.js"), "// yaml");
+	}
+	if (withJiti) {
+		await put(join(base, "node_modules", "jiti", "package.json"), "{}");
+		await put(join(base, "node_modules", "jiti", "lib", "jiti.mjs"), "// jiti");
+		await put(join(base, "node_modules", "jiti", "dist", "jiti.cjs"), "// jiti");
 	}
 	if (withWebfetch) {
 		await put(join(base, "pideck-q-webfetch.ts"), "// webfetch");
@@ -186,7 +195,7 @@ test("a build with the full change-pi-prompt runtime set passes", async () => {
 		const result = await verifyBuildArtifacts({ repoRoot: repo });
 		assert.equal(result.ok, true, result.errors.join("\n"));
 		// Native backend, Qt dependency, renderer entries/assets and extension runtime files.
-		assert.equal(result.checked.length, 40, JSON.stringify(result.checked));
+		assert.equal(result.checked.length, 45, JSON.stringify(result.checked));
 	});
 });
 
@@ -245,6 +254,33 @@ test("missing or empty acorn dist/acorn.js fails verification", async () => {
 		const result = await verifyBuildArtifacts({ repoRoot: repo });
 		assert.equal(result.ok, false);
 		assert.match(result.errors.join("\n"), /Empty or invalid acorn runtime file.*dist.*acorn\.js/);
+	});
+});
+
+test("missing or empty yaml and jiti extension dependencies fail verification", async () => {
+	await withTempRepo(async (repo) => {
+		await createBuildFixture(repo);
+		await putChangePromptFiles(repo, { withYaml: false });
+		const result = await verifyBuildArtifacts({ repoRoot: repo });
+		assert.equal(result.ok, false);
+		assert.match(result.errors.join("\n"), /Missing packaged extension dependency.*yaml.*dist.*index\.js/);
+	});
+
+	await withTempRepo(async (repo) => {
+		await createBuildFixture(repo);
+		await putChangePromptFiles(repo);
+		await put(join(repo, "out", "resources", "extensions", "node_modules", "yaml", "dist", "index.js"), "");
+		const result = await verifyBuildArtifacts({ repoRoot: repo });
+		assert.equal(result.ok, false);
+		assert.match(result.errors.join("\n"), /Empty or invalid yaml runtime file.*dist.*index\.js/);
+	});
+
+	await withTempRepo(async (repo) => {
+		await createBuildFixture(repo);
+		await putChangePromptFiles(repo, { withJiti: false });
+		const result = await verifyBuildArtifacts({ repoRoot: repo });
+		assert.equal(result.ok, false);
+		assert.match(result.errors.join("\n"), /Missing packaged extension dependency.*jiti.*lib.*jiti\.mjs/);
 	});
 });
 

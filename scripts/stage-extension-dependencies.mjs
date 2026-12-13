@@ -3,8 +3,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
- * Copy only JavaScript implementation files from a dependency library. Source
- * maps and test modules are useful while developing but are not runtime input.
+ * Copy only JavaScript runtime implementation files from a dependency library. Source
+ * maps, type declarations, and test modules are useful while developing but are not runtime input.
  */
 async function copyJavaScriptTree(sourceRoot, destinationRoot) {
 	let copied = 0;
@@ -16,7 +16,7 @@ async function copyJavaScriptTree(sourceRoot, destinationRoot) {
 			copied += await copyJavaScriptTree(sourcePath, destinationPath);
 			continue;
 		}
-		if (!entry.isFile() || !entry.name.endsWith(".js") || entry.name.endsWith(".test.js")) continue;
+		if (!entry.isFile() || !/\.(?:js|mjs|cjs)$/.test(entry.name) || /\.test\.(?:js|mjs|cjs)$/.test(entry.name)) continue;
 		await mkdir(dirname(destinationPath), { recursive: true });
 		await copyFile(sourcePath, destinationPath);
 		copied += 1;
@@ -60,14 +60,37 @@ async function stageAcornAt(projectRoot, destinationRoot) {
 	return copied;
 }
 
+async function stageYamlAt(projectRoot, destinationRoot) {
+	const sourceRoot = join(projectRoot, "node_modules", "yaml");
+	await resetDirectory(destinationRoot);
+	let copied = await copyFiles(sourceRoot, destinationRoot, ["package.json", "util.js", "browser/package.json"], "yaml");
+	copied += await copyJavaScriptTree(join(sourceRoot, "dist"), join(destinationRoot, "dist"));
+	copied += await copyJavaScriptTree(join(sourceRoot, "browser"), join(destinationRoot, "browser"));
+	return copied;
+}
+
+async function stageJitiAt(projectRoot, destinationRoot) {
+	const sourceRoot = join(projectRoot, "node_modules", "jiti");
+	await resetDirectory(destinationRoot);
+	let copied = await copyFiles(sourceRoot, destinationRoot, ["package.json"], "jiti");
+	copied += await copyJavaScriptTree(join(sourceRoot, "lib"), join(destinationRoot, "lib"));
+	copied += await copyJavaScriptTree(join(sourceRoot, "dist"), join(destinationRoot, "dist"));
+	return copied;
+}
+
 /** Stage only the libraries resolved externally by built-in Agent extensions. */
 export async function stageExtensionDependencies({ projectRoot = process.cwd(), stageRoot } = {}) {
   const root = resolve(projectRoot);
   const output = resolve(stageRoot ?? join(root, "release", "win-unpacked"));
   const dependencies = join(output, "resources", "extensions", "node_modules");
+  // Reset the entire staged dependency tree so untracked local packages under
+  // resources/extensions/node_modules/ cannot mask a missing dependency during local pack.
+  await resetDirectory(dependencies);
   const counts = {
     extensionUndici: await stageUndiciAt(root, join(dependencies, "undici")),
     extensionAcorn: await stageAcornAt(root, join(dependencies, "acorn")),
+    extensionYaml: await stageYamlAt(root, join(dependencies, "yaml")),
+    extensionJiti: await stageJitiAt(root, join(dependencies, "jiti")),
   };
   return { projectRoot: root, stageRoot: output, counts };
 }

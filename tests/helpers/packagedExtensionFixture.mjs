@@ -41,4 +41,9 @@ export const PACKAGED_EXTENSION_FIXTURE_FILES = [
 	"node_modules/undici/package.json",
 	"node_modules/acorn/package.json",
 	"node_modules/acorn/dist/acorn.js",
+	"node_modules/yaml/package.json",
+	"node_modules/yaml/dist/index.js",
+	"node_modules/jiti/package.json",
+	"node_modules/jiti/lib/jiti.mjs",
+	"node_modules/jiti/dist/jiti.cjs",
 ];

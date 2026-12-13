@@ -93,6 +93,11 @@ async function makeStage({ leftovers = [], extraFiles = [] } = {}) {
 	await writeFileAt(root, "resources/extensions/node_modules/undici/package.json", "{\"name\":\"undici\"}\n");
 	await writeFileAt(root, "resources/extensions/node_modules/acorn/package.json", "{\"name\":\"acorn\"}\n");
 	await writeFileAt(root, "resources/extensions/node_modules/acorn/dist/acorn.js", "module.exports={};\n");
+	await writeFileAt(root, "resources/extensions/node_modules/yaml/package.json", "{\"name\":\"yaml\"}\n");
+	await writeFileAt(root, "resources/extensions/node_modules/yaml/dist/index.js", "module.exports={};\n");
+	await writeFileAt(root, "resources/extensions/node_modules/jiti/package.json", "{\"name\":\"jiti\"}\n");
+	await writeFileAt(root, "resources/extensions/node_modules/jiti/lib/jiti.mjs", "export {};\n");
+	await writeFileAt(root, "resources/extensions/node_modules/jiti/dist/jiti.cjs", "module.exports={};\n");
 
 	for (const leftover of leftovers) {
 		// Directories are created with a file inside so "empty node/ dir" is not the only
@@ -199,7 +204,7 @@ describe("native2 C++ package de-Node gate", () => {
 			);
 		}
 		// pi resolves these beside the built-in extensions with its own runtime.
-		for (const kept of ["undici", "acorn"]) {
+		for (const kept of ["undici", "acorn", "yaml", "jiti"]) {
 			const info = await stat(join(REAL_CPP_STAGE, "resources", "extensions", "node_modules", kept));
 			assert.equal(info.isDirectory(), true, `${kept} must stay in the extension dependency tree`);
 		}

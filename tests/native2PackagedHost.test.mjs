@@ -194,7 +194,7 @@ if (!available) {
 			}
 			// 2. The TS extensions keep their own dependencies: pi loads them, they are product
 			//    content, not the business Node runtime.
-			for (const dependency of ["acorn", "undici"]) {
+			for (const dependency of ["acorn", "jiti", "undici", "yaml"]) {
 				assert.ok(
 					existsSync(join(stage, "resources", "extensions", "node_modules", dependency)),
 					`extension dependency ${dependency} must stay in the package`,
