@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { createProbePi } from "./helpers/native2ProbePi.mjs";
 import {
 	SseClient,
 	createFakePi,
@@ -478,6 +479,46 @@ describe("native2 backend startup tasks", () => {
 		assert.equal(existsSync(bareSettings), false, "startup must not create pi's settings.json");
 	});
 
+	test("a busy domain worker does not accumulate startup scans ahead of foreground reads", async (t) => {
+		let probe, gate;
+		const session = await startBackendSession(t, {
+			settings: { wslEnabled: false },
+			projects: [{ id: "one", path: slash(process.cwd()) }, { id: "two", path: slash(join(process.cwd(), "tests")) }],
+			prepare(fixture) {
+				probe = createProbePi(fixture);
+				gate = join(probe.directory, "release");
+				probe.setScenario({ versionGate: gate });
+				return {
+					settings: { customPiPath: probe.shim },
+					env: {
+						FAKE_PI_SCENARIO: probe.scenarioPath,
+						FAKE_PI_LOG: probe.logPath,
+						PIDECK_CATALOG_PREWARM_DELAY_MS: "3000",
+					},
+				};
+			},
+		});
+		const sse = new SseClient(`${session.baseUrl}__pideck/events?token=${encodeURIComponent(session.token)}`);
+		await sse.connect();
+		t.after(() => sse.close());
+		const refreshed = () => sse.frames.filter(frame => frame.payload.channel === "sessions:catalog-refreshed");
+		const check = session.invoke("pi:check", []);
+		try {
+			await waitFor(() => probe.starts().length > 0, "probe never started");
+			// Hold the worker past both original startup timers (3 s and 4.5 s).
+			await sleep(5_000);
+			assert.equal(probe.exits().length, 0);
+		} finally {
+			writeFileSync(gate, "release");
+			await check;
+		}
+		await waitFor(() => refreshed().length > 0, "first scan did not complete");
+		const read = await session.invoke("sessions:catalog-list", ["one", { scan: false }]);
+		assert.equal(read.payload.ok, true);
+		assert.equal(refreshed().length, 1, "second scan ran ahead of the foreground read");
+		await waitFor(() => refreshed().length === 2, "second scan was lost");
+	});
+
 	test("prewarms every project catalog in the background and keeps scan:false read-only", async (t) => {
 		const state = {};
 		const session = await startBackendSession(t, {
@@ -495,7 +536,7 @@ describe("native2 backend startup tasks", () => {
 				});
 				return {
 					settings: { customPiPath: fakePi.shim },
-					env: { PIDECK_HOME: localHome, PIDECK_HOST_HOME: localHome },
+					env: { PIDECK_HOME: localHome, PIDECK_HOST_HOME: localHome, PIDECK_CATALOG_PREWARM_DELAY_MS: "3000" },
 				};
 			},
 		});
