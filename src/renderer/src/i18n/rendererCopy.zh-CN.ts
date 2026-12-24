@@ -221,6 +221,8 @@ export const zhCN = {
   "app.forkFailed": "Fork 失败：{error}",
   "app.agentCreateTimeout": "Agent 启动超时，请检查 pi 是否能正常启动，或稍后重试。",
   "app.sessionRefreshTimeout": "会话列表刷新超时，请稍后重试。",
+  "app.sessionHistoryLoading": "正在加载会话历史…",
+  "app.sessionSendCancelled": "已取消发送这条消息。",
   "app.agentStarting": "正在启动 Agent…",
   "app.agentStartingPlaceholder": "Agent 正在启动…",
   "app.abortRequested": "已请求停止当前响应",

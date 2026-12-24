@@ -1,6 +1,7 @@
 import type { DesktopRpcTransport } from "@shared/desktop/DesktopRpcTransport";
 import { MAX_NATIVE_RPC_BODY_BYTES } from "@shared/desktop/nativeLimits";
 import { ipcChannels } from "../../../shared/ipc";
+import { NativeRpcQueue } from "./nativeRpcQueue";
 
 const NATIVE_HEARTBEAT_CATCHUP_DELAY_MS = 400;
 /**
@@ -122,6 +123,7 @@ export class NativeDesktopTransport implements DesktopRpcTransport {
 	private readyTimer: ReturnType<typeof setTimeout> | null = null;
 	private eventSourceErrored = false;
 	private readonly queuedEvents: QueuedEvent[] = [];
+	private readonly rpcQueue = new NativeRpcQueue();
 	private activated = false;
 	private disposed = false;
 	private lastEventSeq = 0;
@@ -463,25 +465,31 @@ export class NativeDesktopTransport implements DesktopRpcTransport {
 			}, timeoutMs);
 		}
 		try {
-			const response = await fetch(new URL("/__pideck/rpc", this.baseUrl), {
-				method: "POST",
-				headers: {
-					"content-type": "application/json",
-					"x-pideck-token": this.token,
-				},
-				body,
-				signal: controller.signal,
+			// Queue time counts against the original deadline. Clipboard and visibility
+			// reads have short deadlines and must not wait behind bulk history reads.
+			const bulkRead = timeoutMs === NATIVE_READ_RPC_TIMEOUT_MS;
+			const result = await this.rpcQueue.run(channel, args[0], bulkRead, controller.signal, async () => {
+				const response = await fetch(new URL("/__pideck/rpc", this.baseUrl), {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						"x-pideck-token": this.token,
+					},
+					body,
+					signal: controller.signal,
+				});
+				let payload: NativeRpcResponse<T>;
+				try {
+					payload = (await response.json()) as NativeRpcResponse<T>;
+				} catch {
+					throw new Error(`Native RPC returned non-JSON response (${response.status})`);
+				}
+				if (!response.ok || !payload.ok) {
+					throw new Error(payload.error?.message || `Native RPC failed (${response.status})`);
+				}
+				return payload.result;
 			});
-			let payload: NativeRpcResponse<T>;
-			try {
-				payload = (await response.json()) as NativeRpcResponse<T>;
-			} catch {
-				throw new Error(`Native RPC returned non-JSON response (${response.status})`);
-			}
-			if (!response.ok || !payload.ok) {
-				throw new Error(payload.error?.message || `Native RPC failed (${response.status})`);
-			}
-			return payload.result as T;
+			return result as T;
 		} catch (error) {
 			if (timedOut && timeoutMs !== undefined) {
 				throw new Error(`Native RPC timed out after ${timeoutMs}ms: ${channel}`);
@@ -510,6 +518,7 @@ export class NativeDesktopTransport implements DesktopRpcTransport {
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
+		this.rpcQueue.dispose();
 		if (!this.readySettled) this.settleReady();
 		this.cancelHeartbeatRecovery();
 		this.cancelClosedReconnect();

@@ -5,10 +5,11 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
+#include <QStringList>
+#include <QTimer>
 
 #include <memory>
 
-class QTimer;
 struct ChannelServices;
 
 /**
@@ -66,11 +67,12 @@ private:
     /** Fill existing pi settings files, reusing a cached version hint when available. */
     void ensurePiSettingsDefaults(const QString &piVersion);
     /**
-     * Warm the session catalog of every project in the background (oracle: 3 s after
-     * start, then one project every 1.5 s) and push `sessions:catalog-refreshed` per
-     * project once the merge landed, so the sidebar never waits for a cold scan.
+     * Warm each project in the background and push `sessions:catalog-refreshed` after
+     * each merge. Leave a gap for foreground reads even when a scan took seconds.
      */
     void prewarmCatalogScans();
+    /** Submit at most one startup scan to the shared domain worker. */
+    void prewarmNextProject();
 
     /** Fill pi's settings.json defaults without overwriting user values. */
     void ensurePiSettingsDefaultsNow();
@@ -79,8 +81,8 @@ private:
     QString settingsPath() const;
 
     Deps m_deps;
-    /** Staggered prewarm timers (cancelled by `stop()`). */
-    QList<QTimer *> m_prewarmTimers;
+    QTimer m_prewarmTimer;
+    QStringList m_prewarmProjects;
     /** Detection runs on its own thread; only used to avoid a second run. */
     bool m_editorDetectionStarted = false;
     bool m_started = false;

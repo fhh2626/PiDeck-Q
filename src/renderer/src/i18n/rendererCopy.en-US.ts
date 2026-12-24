@@ -219,6 +219,8 @@ export const enUS: Record<TranslationKey, string> = {
   "app.forkCancelled": "Fork cancelled",
   "app.forkMissingEntryId": "Cannot fork this message (missing session entryId)",
   "app.forkFailed": "Fork failed: {error}",
+  "app.sessionHistoryLoading": "Loading session history...",
+  "app.sessionSendCancelled": "Sending this message was cancelled.",
   "app.agentStarting": "Starting Agent...",
   "app.agentStartingPlaceholder": "Agent is starting...",
   "app.abortRequested": "Stop requested",

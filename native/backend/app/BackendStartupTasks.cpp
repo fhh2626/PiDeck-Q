@@ -45,6 +45,8 @@ constexpr int kCatalogPrewarmStaggerMs = 1'500;
 BackendStartupTasks::BackendStartupTasks(Deps deps, QObject *parent)
     : QObject(parent), m_deps(std::move(deps))
 {
+    m_prewarmTimer.setSingleShot(true);
+    connect(&m_prewarmTimer, &QTimer::timeout, this, &BackendStartupTasks::prewarmNextProject);
 }
 
 BackendStartupTasks::~BackendStartupTasks()
@@ -137,11 +139,8 @@ void BackendStartupTasks::stop()
 {
     if (m_stopped) return;
     m_stopped = true;
-    for (QTimer *timer : m_prewarmTimers) {
-        timer->stop();
-        timer->deleteLater();
-    }
-    m_prewarmTimers.clear();
+    m_prewarmTimer.stop();
+    m_prewarmProjects.clear();
 }
 
 void BackendStartupTasks::publishStartupProjects()
@@ -278,34 +277,35 @@ void BackendStartupTasks::prewarmCatalogScans()
     const int delayOverride = qEnvironmentVariableIntValue("PIDECK_CATALOG_PREWARM_DELAY_MS", &hasDelayOverride);
     const int initialDelayMs = hasDelayOverride
         ? qBound(kCatalogPrewarmDelayMs, delayOverride, 60'000) : kCatalogPrewarmDelayMs;
-    // Same cadence as the oracle's startup prewarm: one initial delay, then the projects are
-    // scanned one after another so a large catalog never competes with the first render.
-    for (int index = 0; index < projects.size(); ++index) {
-        const QString projectId =
-            projects.at(index).toObject().value(QStringLiteral("id")).toString();
-        if (projectId.isEmpty()) continue;
-        auto *timer = new QTimer(this);
-        timer->setSingleShot(true);
-        m_prewarmTimers.append(timer);
-        connect(timer, &QTimer::timeout, this, [this, timer, projectId] {
-            m_prewarmTimers.removeAll(timer);
-            timer->deleteLater();
-            if (m_stopped || !m_deps.services || !m_deps.services->catalogScans) return;
-            m_deps.services->catalogScans->schedule(
-                projectId, [this, projectId](std::function<void()> done) {
-                    if (m_stopped || !m_deps.services) {
-                        done();
-                        return;
-                    }
-                    // The scan itself runs on the domain executor; `done` releases the
-                    // scheduler slot so a second trigger merges instead of scanning twice.
-                    sessionchannels::refreshCatalogInBackground(*m_deps.services, projectId,
-                                                                std::move(done));
-                });
-        });
-        timer->start(initialDelayMs + index * kCatalogPrewarmStaggerMs);
+    for (const QJsonValue &project : projects) {
+        const QString projectId = project.toObject().value(QStringLiteral("id")).toString();
+        if (!projectId.isEmpty()) m_prewarmProjects.append(projectId);
     }
+    if (!m_prewarmProjects.isEmpty()) m_prewarmTimer.start(initialDelayMs);
 }
+
+void BackendStartupTasks::prewarmNextProject()
+{
+    if (m_stopped || m_prewarmProjects.isEmpty() || !m_deps.services || !m_deps.services->catalogScans) return;
+    const QString projectId = m_prewarmProjects.takeFirst();
+    QPointer<BackendStartupTasks> self(this);
+    m_deps.services->catalogScans->schedule(projectId, [self, projectId](std::function<void()> done) {
+        if (!self || self->m_stopped) {
+            done();
+            return;
+        }
+        // History reads share the serial domain worker. Stagger from completion, not
+        // launch, so a slow disk cannot queue the entire inventory ahead of a click.
+        sessionchannels::refreshCatalogInBackground(*self->m_deps.services, projectId,
+            [self, done = std::move(done)] {
+                done();
+                if (self && !self->m_stopped && !self->m_prewarmProjects.isEmpty()) {
+                    self->m_prewarmTimer.start(kCatalogPrewarmStaggerMs);
+                }
+            });
+    });
+}
+
 void BackendStartupTasks::ensurePiSettingsDefaultsNow()
 {
     if (m_stopped || !m_deps.services) return;

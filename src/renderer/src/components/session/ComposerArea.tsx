@@ -26,7 +26,7 @@ import {
 import { ComposerPickerHost } from "./ComposerPickerHost";
 import { SecurityLevelMenu } from "./SecurityLevelMenu";
 import { useAskPanel } from "../../hooks/useAskPanel";
-import { modelPendingByIdAtom, setSessionDraftAtom, thinkingLevelPendingByIdAtom } from "../../atoms/composer-atoms";
+import { modelPendingByIdAtom, sessionDraftByIdAtom, setSessionDraftAtom, thinkingLevelPendingByIdAtom } from "../../atoms/composer-atoms";
 import { sessionRecordByIdAtomFamily } from "../../atoms";
 import { useSessionPaneActions } from "./SessionPaneServices";
 import { desktopApi } from "../../desktopApi";
@@ -164,10 +164,16 @@ export const ComposerArea = forwardRef<HTMLElement, ComposerAreaProps>(function 
   /** 并行问询发送：消息投递到独立匿名会话（不打断当前输出），并显示结果胶囊；
    *  点击发送即清空输入框（与正常发送语义一致），失败由胶囊/toast 反馈 */
   const handleAskSend = async () => {
-    const text = composer.draft.trim();
-    if (!text || !sessionRecord?.projectId) return;
-    store.set(setSessionDraftAtom, { sessionId: props.sessionId, value: "" });
-    await askPanel.sendToAsk(sessionRecord.projectId, text);
+    const { sessionId } = props;
+    const draft = composer.draft;
+    if (!draft.trim() || !sessionRecord?.projectId) return;
+    store.set(setSessionDraftAtom, { sessionId, value: "" });
+    await askPanel.sendToAsk(sessionRecord.projectId, draft.trim(), () => {
+      // 恢复到原会话，不能覆盖等待期间的新输入或重新创建已删除会话的草稿。
+      if (store.get(sessionRecordByIdAtomFamily(sessionId)) && !store.get(sessionDraftByIdAtom)[sessionId]) {
+        store.set(setSessionDraftAtom, { sessionId, value: draft });
+      }
+    });
   };
   const prewarmStartedForSessionRef = useRef<string | undefined>(undefined);
   useEffect(() => {

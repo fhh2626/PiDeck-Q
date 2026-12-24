@@ -8,7 +8,7 @@ import {
 import { sessionRecordsAtom } from "../atoms/session-atoms";
 import { sessionRuntimeBySessionIdAtomFamily } from "../atoms/session-selectors";
 import { desktopApi } from "../desktopApi";
-import { t } from "../i18n";
+import { t, translateI18nDescriptor } from "../i18n";
 import { showNotice } from "../utils/notice";
 
 /**
@@ -70,7 +70,7 @@ export function useAskPanel() {
 	);
 
 	const sendToAsk = useCallback(
-		async (projectId: string, text: string): Promise<boolean> => {
+		async (projectId: string, text: string, onRejected?: () => void): Promise<boolean> => {
 			const id = await ensureSession(projectId);
 			if (!id) return false;
 			// 胶囊先显示：会话创建/启动需要数秒，先给用户即时反馈（创建中/等待响应状态）
@@ -83,12 +83,16 @@ export function useAskPanel() {
 					return false;
 				}
 				// 直接投递：用户消息由主进程按 sessionId 广播进消息缓存，无需乐观写入
-				await desktopApi.sessions.sendPrompt({
+				const result = await desktopApi.sessions.sendPrompt({
 					sessionId: id,
 					requestId: crypto.randomUUID(),
 					message: text,
 				});
-				return true;
+				if (result.accepted) return true;
+				// 关闭问询可能取消尚未发出的请求。只有明确拒绝时才恢复草稿，避免重复投递。
+				if (result.delivery !== "unknown") onRejected?.();
+				showNotice(translateI18nDescriptor(result, result.error), Number.POSITIVE_INFINITY, "error");
+				return false;
 			} catch (error) {
 				// 发送失败属会话异常，常驻提示直到用户手动关闭
 				showNotice(error instanceof Error ? error.message : String(error), Number.POSITIVE_INFINITY, "error");
